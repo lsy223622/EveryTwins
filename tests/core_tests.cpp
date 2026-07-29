@@ -1,0 +1,616 @@
+#include "everytwins/candidate_scope.h"
+#include "everytwins/everything_client.h"
+#include "everytwins/full_hasher.h"
+#include "everytwins/sample_hasher.h"
+#include "everytwins/size_candidate_group.h"
+#include "everytwins/storage_class.h"
+
+#include <windows.h>
+
+#include <array>
+#include <atomic>
+#include <cstddef>
+#include <cstdint>
+#include <filesystem>
+#include <fstream>
+#include <iostream>
+#include <limits>
+#include <memory>
+#include <stdexcept>
+#include <string>
+#include <system_error>
+#include <utility>
+#include <vector>
+
+namespace {
+
+class TestFailure final : public std::runtime_error {
+public:
+    explicit TestFailure(const std::string& message)
+        : std::runtime_error(message) {
+    }
+};
+
+void Require(const bool condition, const char* message) {
+    if (!condition) {
+        throw TestFailure(message);
+    }
+}
+
+void RequireErrorCode(
+    const everytwins::GroupingErrorCode actual,
+    const everytwins::GroupingErrorCode expected,
+    const char* message) {
+    if (actual != expected) {
+        throw TestFailure(message);
+    }
+}
+
+everytwins::FileMetadata MakeCandidate(
+    const std::uint64_t size,
+    const wchar_t* path,
+    const std::size_t query_sequence) {
+    everytwins::FileMetadata candidate{};
+    candidate.path = std::filesystem::path(path);
+    candidate.size = size;
+    candidate.modified_time = FILETIME{0x12345678U, 0x00000001U};
+    candidate.attributes = FILE_ATTRIBUTE_ARCHIVE;
+    candidate.query_sequence = query_sequence;
+    return candidate;
+}
+
+struct ObservedGroup final {
+    std::uint64_t size{};
+    std::uint64_t file_count{};
+    bool spilled{};
+    std::vector<std::wstring> paths{};
+};
+
+ObservedGroup ObserveGroup(const everytwins::SizeCandidateGroup& group) {
+    ObservedGroup observed{};
+    observed.size = group.size();
+    observed.file_count = group.file_count();
+    observed.spilled = group.is_spilled();
+
+    everytwins::GroupingError error{};
+    const bool succeeded = group.ForEachFile(
+        [&observed](const everytwins::FileMetadata& candidate) {
+            observed.paths.push_back(candidate.path.native());
+            return true;
+        },
+        error);
+    Require(succeeded, "reading an emitted group failed");
+    RequireErrorCode(error.code, everytwins::GroupingErrorCode::None, "reading an emitted group reported an error");
+    return observed;
+}
+
+class TemporaryFixture final {
+public:
+    TemporaryFixture() {
+        std::error_code error;
+        const std::filesystem::path temporary_directory = std::filesystem::temp_directory_path(error);
+        Require(!error, "the system temporary directory is unavailable");
+
+        static std::atomic_uint64_t counter{};
+        root_ = temporary_directory /
+            (L"EveryTwins-test-" + std::to_wstring(::GetCurrentProcessId()) + L"-" +
+             std::to_wstring(::GetTickCount64()) + L"-" +
+             std::to_wstring(counter.fetch_add(1U, std::memory_order_relaxed)));
+        const bool created = std::filesystem::create_directory(root_, error);
+        Require(created && !error, "could not create a disposable test directory");
+    }
+
+    ~TemporaryFixture() {
+        std::error_code ignored;
+        std::filesystem::remove_all(root_, ignored);
+    }
+
+    TemporaryFixture(const TemporaryFixture&) = delete;
+    TemporaryFixture& operator=(const TemporaryFixture&) = delete;
+
+    [[nodiscard]] const std::filesystem::path& root() const noexcept {
+        return root_;
+    }
+
+private:
+    std::filesystem::path root_{};
+};
+
+std::size_t CountDirectoryEntries(const std::filesystem::path& directory) {
+    std::error_code error;
+    std::size_t count{};
+    std::filesystem::directory_iterator iterator(directory, error);
+    const std::filesystem::directory_iterator end{};
+    while (!error && iterator != end) {
+        ++count;
+        iterator.increment(error);
+    }
+    Require(!error, "could not inspect the disposable test directory");
+    return count;
+}
+
+void WriteFixtureBytes(
+    const std::filesystem::path& path,
+    const std::vector<std::uint8_t>& bytes) {
+    std::ofstream stream(path, std::ios::binary | std::ios::trunc);
+    Require(static_cast<bool>(stream), "could not create a disposable sample file");
+    if (!bytes.empty()) {
+        stream.write(
+            reinterpret_cast<const char*>(bytes.data()),
+            static_cast<std::streamsize>(bytes.size()));
+    }
+    Require(static_cast<bool>(stream), "could not write a disposable sample file");
+}
+
+std::vector<std::uint8_t> MakeFixtureBytes(const std::size_t size) {
+    std::vector<std::uint8_t> bytes(size);
+    for (std::size_t index = 0U; index < bytes.size(); ++index) {
+        bytes[index] = static_cast<std::uint8_t>((index * 31U + index / 7U + 0x5aU) & 0xffU);
+    }
+    return bytes;
+}
+
+std::vector<std::uint8_t> MakeBlake3FixtureBytes(const std::size_t size) {
+    std::vector<std::uint8_t> bytes(size);
+    for (std::size_t index = 0U; index < bytes.size(); ++index) {
+        bytes[index] = static_cast<std::uint8_t>(index % 251U);
+    }
+    return bytes;
+}
+
+void PushAndRequireContinue(
+    everytwins::SizeCandidateGroupBuilder& builder,
+    const everytwins::FileMetadata& candidate,
+    const everytwins::SizeGroupCallback& on_group,
+    everytwins::GroupingStatistics& statistics,
+    everytwins::GroupingError& error) {
+    const everytwins::GroupingOutcome outcome = builder.Push(candidate, on_group, statistics, error);
+    Require(outcome == everytwins::GroupingOutcome::Continue, "unexpected grouping failure");
+    RequireErrorCode(error.code, everytwins::GroupingErrorCode::None, "grouping reported an unexpected error");
+}
+
+void TestDescendingGrouping() {
+    everytwins::GroupingOptions options{};
+    options.max_in_memory_group_entries = 8U;
+    everytwins::SizeCandidateGroupBuilder builder(options);
+    everytwins::GroupingStatistics statistics{};
+    everytwins::GroupingError error{};
+    std::vector<ObservedGroup> groups;
+    const auto on_group = [&groups](const everytwins::SizeCandidateGroup& group) {
+        groups.push_back(ObserveGroup(group));
+        return true;
+    };
+
+    const std::array<everytwins::FileMetadata, 5U> candidates = {{
+        MakeCandidate(900U, L"D:\\fixture\\large-a.bin", 0U),
+        MakeCandidate(900U, L"D:\\fixture\\large-b.bin", 1U),
+        MakeCandidate(400U, L"D:\\fixture\\small-a.bin", 2U),
+        MakeCandidate(400U, L"D:\\fixture\\small-b.bin", 3U),
+        MakeCandidate(100U, L"D:\\fixture\\singleton.bin", 4U),
+    }};
+    for (const auto& candidate : candidates) {
+        PushAndRequireContinue(builder, candidate, on_group, statistics, error);
+    }
+
+    Require(builder.Finish(on_group, statistics, error) == everytwins::GroupingOutcome::Continue, "descending finish failed");
+    Require(groups.size() == 2U, "descending grouping emitted the wrong number of groups");
+    Require(groups[0].size == 900U && groups[0].file_count == 2U, "descending first group is incorrect");
+    Require(groups[1].size == 400U && groups[1].file_count == 2U, "descending second group is incorrect");
+    Require(!groups[0].spilled && !groups[1].spilled, "ordinary groups were unexpectedly spooled");
+    Require(statistics.received_candidate_count == 5U, "descending received count is incorrect");
+    Require(statistics.source_size_group_count == 3U, "descending source group count is incorrect");
+    Require(statistics.emitted_group_count == 2U, "descending emitted count is incorrect");
+    Require(statistics.discarded_singleton_count == 1U, "descending singleton count is incorrect");
+    Require(statistics.largest_group_entry_count == 2U, "descending largest group count is incorrect");
+    Require(statistics.max_in_memory_group_entry_count == 2U, "descending in-memory maximum is incorrect");
+}
+
+void TestAscendingGrouping() {
+    everytwins::GroupingOptions options{};
+    options.scan_order = everytwins::ScanOrder::SizeAscending;
+    options.max_in_memory_group_entries = 8U;
+    everytwins::SizeCandidateGroupBuilder builder(options);
+    everytwins::GroupingStatistics statistics{};
+    everytwins::GroupingError error{};
+    std::vector<ObservedGroup> groups;
+    const auto on_group = [&groups](const everytwins::SizeCandidateGroup& group) {
+        groups.push_back(ObserveGroup(group));
+        return true;
+    };
+
+    const std::array<everytwins::FileMetadata, 6U> candidates = {{
+        MakeCandidate(100U, L"D:\\fixture\\a-1.bin", 0U),
+        MakeCandidate(100U, L"D:\\fixture\\a-2.bin", 1U),
+        MakeCandidate(400U, L"D:\\fixture\\b-1.bin", 2U),
+        MakeCandidate(400U, L"D:\\fixture\\b-2.bin", 3U),
+        MakeCandidate(900U, L"D:\\fixture\\c-1.bin", 4U),
+        MakeCandidate(900U, L"D:\\fixture\\c-2.bin", 5U),
+    }};
+    for (const auto& candidate : candidates) {
+        PushAndRequireContinue(builder, candidate, on_group, statistics, error);
+    }
+
+    Require(builder.Finish(on_group, statistics, error) == everytwins::GroupingOutcome::Continue, "ascending finish failed");
+    Require(groups.size() == 3U, "ascending grouping emitted the wrong number of groups");
+    Require(groups[0].size == 100U && groups[1].size == 400U && groups[2].size == 900U, "ascending group order is incorrect");
+    Require(statistics.discarded_singleton_count == 0U, "ascending discarded a non-singleton group");
+}
+
+void TestInputOrderViolation() {
+    everytwins::GroupingOptions options{};
+    everytwins::SizeCandidateGroupBuilder builder(options);
+    everytwins::GroupingStatistics statistics{};
+    everytwins::GroupingError error{};
+    std::size_t emitted_groups{};
+    const auto on_group = [&emitted_groups](const everytwins::SizeCandidateGroup&) {
+        ++emitted_groups;
+        return true;
+    };
+
+    PushAndRequireContinue(builder, MakeCandidate(900U, L"D:\\fixture\\first.bin", 0U), on_group, statistics, error);
+    PushAndRequireContinue(builder, MakeCandidate(900U, L"D:\\fixture\\first-copy.bin", 1U), on_group, statistics, error);
+    PushAndRequireContinue(builder, MakeCandidate(400U, L"D:\\fixture\\second.bin", 2U), on_group, statistics, error);
+    const everytwins::GroupingOutcome outcome = builder.Push(
+        MakeCandidate(500U, L"D:\\fixture\\out-of-order.bin", 3U),
+        on_group,
+        statistics,
+        error);
+    Require(outcome == everytwins::GroupingOutcome::Failed, "out-of-order input was accepted");
+    RequireErrorCode(error.code, everytwins::GroupingErrorCode::InputOrderViolation, "wrong error for out-of-order input");
+    Require(emitted_groups == 1U, "out-of-order input emitted an invalid extra group");
+}
+
+void TestSpilledGroupAndCleanup() {
+    TemporaryFixture fixture;
+    everytwins::GroupingError storage_error{};
+    auto storage = everytwins::SessionTemporaryStorage::Create(fixture.root(), storage_error);
+    Require(storage != nullptr, "could not create session temporary storage");
+    RequireErrorCode(storage_error.code, everytwins::GroupingErrorCode::None, "storage creation reported an error");
+    const std::filesystem::path session_directory = storage->directory();
+    Require(std::filesystem::exists(session_directory), "session storage directory was not created");
+
+    {
+        everytwins::GroupingOptions options{};
+        options.max_in_memory_group_entries = 2U;
+        options.temporary_storage = storage;
+        everytwins::SizeCandidateGroupBuilder builder(options);
+        everytwins::GroupingStatistics statistics{};
+        everytwins::GroupingError error{};
+        std::vector<ObservedGroup> groups;
+        std::size_t entries_during_callback{};
+        const auto on_group = [&](const everytwins::SizeCandidateGroup& group) {
+            groups.push_back(ObserveGroup(group));
+            entries_during_callback = CountDirectoryEntries(session_directory);
+            return true;
+        };
+
+        for (std::size_t index = 0U; index < 5U; ++index) {
+            const std::wstring path = L"D:\\fixture\\spooled-" + std::to_wstring(index) + L".bin";
+            PushAndRequireContinue(
+                builder,
+                MakeCandidate(777U, path.c_str(), index),
+                on_group,
+                statistics,
+                error);
+        }
+
+        Require(builder.Finish(on_group, statistics, error) == everytwins::GroupingOutcome::Continue, "spilled group finish failed");
+        Require(groups.size() == 1U, "spilled grouping emitted the wrong number of groups");
+        Require(groups[0].spilled, "oversized group was not spooled");
+        Require(groups[0].file_count == 5U && groups[0].paths.size() == 5U, "spooled group count is incorrect");
+        Require(groups[0].paths[0].ends_with(L"spooled-0.bin"), "spooled metadata order changed");
+        Require(groups[0].paths[4].ends_with(L"spooled-4.bin"), "spooled metadata tail is incorrect");
+        Require(entries_during_callback == 1U, "spool file was not present while the group was being read");
+        Require(CountDirectoryEntries(session_directory) == 0U, "spool file was not removed after the group callback");
+        Require(statistics.spilled_group_count == 1U, "spilled group statistic is incorrect");
+        Require(statistics.spilled_entry_count == 5U, "spilled entry statistic is incorrect");
+        Require(statistics.max_in_memory_group_entry_count == 2U, "spilled in-memory maximum is incorrect");
+    }
+
+    storage.reset();
+    Require(!std::filesystem::exists(session_directory), "session directory was not cleaned up");
+}
+
+void TestSpillRequiresTemporaryStorage() {
+    everytwins::GroupingOptions options{};
+    options.max_in_memory_group_entries = 1U;
+    everytwins::SizeCandidateGroupBuilder builder(options);
+    everytwins::GroupingStatistics statistics{};
+    everytwins::GroupingError error{};
+    const auto on_group = [](const everytwins::SizeCandidateGroup&) { return true; };
+
+    PushAndRequireContinue(builder, MakeCandidate(300U, L"D:\\fixture\\one.bin", 0U), on_group, statistics, error);
+    const everytwins::GroupingOutcome outcome = builder.Push(
+        MakeCandidate(300U, L"D:\\fixture\\two.bin", 1U),
+        on_group,
+        statistics,
+        error);
+    Require(outcome == everytwins::GroupingOutcome::Failed, "oversized group without storage was accepted");
+    RequireErrorCode(
+        error.code,
+        everytwins::GroupingErrorCode::TemporaryStorageUnavailable,
+        "wrong error for missing temporary storage");
+}
+
+void TestCandidateScopeBoundaries() {
+    everytwins::QueryOptions options{};
+    options.include_paths.emplace_back(L"D:/Photo/");
+    options.exclude_paths.emplace_back(L"D:/Photo/Cache/");
+    const everytwins::CandidateScope scope(options);
+
+    Require(scope.IsInScope(std::filesystem::path(L"d:\\photo\\Album\\image.jpg")), "case-insensitive include failed");
+    Require(scope.IsInScope(std::filesystem::path(L"D:\\Photo\\Cache2\\image.jpg")), "path-component boundary was too broad");
+    Require(!scope.IsInScope(std::filesystem::path(L"D:\\Photos\\image.jpg")), "D:\\Photo matched D:\\Photos");
+    Require(!scope.IsInScope(std::filesystem::path(L"D:\\Photo\\Cache\\image.jpg")), "exclude path was not applied");
+    Require(!scope.IsInScope(std::filesystem::path(L"E:\\Photo\\image.jpg")), "outside include root was accepted");
+}
+
+void TestEverythingSearchExpressionSort() {
+    everytwins::QueryOptions descending{};
+    descending.minimum_size_bytes = 123U;
+    const std::wstring descending_expression = everytwins::EverythingClient::BuildSearchExpression(descending);
+    Require(
+        descending_expression.find(L"dupe:size-descending") != std::wstring::npos,
+        "descending search did not encode the Everything duplicate-size sort direction");
+    Require(
+        descending_expression.find(L"dupe:size-ascending") == std::wstring::npos,
+        "descending search encoded the ascending duplicate-size sort direction");
+
+    everytwins::QueryOptions ascending = descending;
+    ascending.scan_order = everytwins::ScanOrder::SizeAscending;
+    const std::wstring ascending_expression = everytwins::EverythingClient::BuildSearchExpression(ascending);
+    Require(
+        ascending_expression.find(L"dupe:size-ascending") != std::wstring::npos,
+        "ascending search did not encode the Everything duplicate-size sort direction");
+    Require(
+        ascending_expression.find(L"dupe:size-descending") == std::wstring::npos,
+        "ascending search encoded the descending duplicate-size sort direction");
+}
+
+void TestConnectionFailure() {
+    everytwins::EverythingConnectionOptions options{};
+    options.instance_names.push_back(
+        L"EveryTwins-test-missing-instance-" +
+        std::to_wstring(::GetCurrentProcessId()) + L"-" +
+        std::to_wstring(::GetTickCount64()));
+
+    everytwins::EverythingClient client;
+    everytwins::EverythingCapabilities capabilities{};
+    everytwins::EverythingError error{};
+    Require(!client.Connect(capabilities, error, options), "a nonexistent Everything instance connected");
+    Require(error.code == everytwins::EverythingErrorCode::IpcUnavailable, "wrong error code for connection failure");
+    Require(!error.message.empty(), "connection failure did not provide an actionable message");
+}
+
+void TestInvalidCandidateCallback() {
+    everytwins::EverythingClient client;
+    everytwins::QueryStatistics statistics{};
+    everytwins::EverythingError error{};
+    const everytwins::QueryOptions options{};
+    Require(
+        !client.EnumerateSizeDuplicateCandidates(options, {}, statistics, error),
+        "an empty candidate callback was accepted");
+    Require(error.code == everytwins::EverythingErrorCode::InvalidOptions, "wrong error for an empty candidate callback");
+}
+
+void TestSampleFingerprintWindowsAndIdentity() {
+    TemporaryFixture fixture;
+    constexpr std::size_t file_size = 512U * 1024U;
+    std::vector<std::uint8_t> base = MakeFixtureBytes(file_size);
+    std::vector<std::uint8_t> same = base;
+    std::vector<std::uint8_t> difference_outside_sample = base;
+    std::vector<std::uint8_t> difference_inside_sample = base;
+    difference_outside_sample[70000U] ^= 0xffU;
+    difference_inside_sample[150000U] ^= 0xffU;
+
+    const auto first_path = fixture.root() / L"sample-a.bin";
+    const auto second_path = fixture.root() / L"sample-b.bin";
+    const auto outside_path = fixture.root() / L"sample-different-outside-window.bin";
+    const auto inside_path = fixture.root() / L"sample-different-inside-window.bin";
+    WriteFixtureBytes(first_path, base);
+    WriteFixtureBytes(second_path, same);
+    WriteFixtureBytes(outside_path, difference_outside_sample);
+    WriteFixtureBytes(inside_path, difference_inside_sample);
+
+    everytwins::SampleHashOptions options{};
+    options.full_read_threshold_override = 320U * 1024U;
+    const everytwins::SampleHasher hasher(options);
+    const everytwins::SampleHashResult first = hasher.Hash(first_path, file_size);
+    const everytwins::SampleHashResult second = hasher.Hash(second_path, file_size);
+    const everytwins::SampleHashResult outside = hasher.Hash(outside_path, file_size);
+    const everytwins::SampleHashResult inside = hasher.Hash(inside_path, file_size);
+
+    Require(first.Succeeded() && second.Succeeded() && outside.Succeeded() && inside.Succeeded(), "sample hashing fixture failed");
+    Require(first.coverage == everytwins::HashCoverage::Sampled, "large fixture was not marked as sampled");
+    Require(first.bytes_read == 5U * 64U * 1024U, "large-file sample read size is incorrect");
+    Require(first.fingerprint == second.fingerprint, "identical files produced different sample fingerprints");
+    Require(first.fingerprint == outside.fingerprint, "an unsampled byte changed the sample fingerprint");
+    Require(first.fingerprint != inside.fingerprint, "a sampled byte did not change the sample fingerprint");
+    Require(first.initial_identity.IsSameFileVersion(first.final_identity), "unchanged file identity did not remain stable");
+    Require(first.fingerprint.ToHex().size() == 64U, "sample fingerprint hex length is incorrect");
+}
+
+void TestSampleStaleCandidateAndCancellation() {
+    TemporaryFixture fixture;
+    const auto path = fixture.root() / L"stale-sample.bin";
+    const std::vector<std::uint8_t> bytes = MakeFixtureBytes(1024U);
+    WriteFixtureBytes(path, bytes);
+
+    const everytwins::SampleHasher hasher;
+    const everytwins::SampleHashResult stale = hasher.Hash(path, bytes.size() - 1U);
+    Require(stale.status == everytwins::SampleHashStatus::ChangedDuringScan, "stale candidate size was accepted");
+
+    everytwins::FileMetadata stale_metadata{};
+    stale_metadata.path = path;
+    stale_metadata.size = bytes.size();
+    stale_metadata.modified_time = FILETIME{};
+    const everytwins::SampleHashResult stale_timestamp = hasher.Hash(stale_metadata);
+    Require(stale_timestamp.status == everytwins::SampleHashStatus::ChangedDuringScan, "stale candidate timestamp was accepted");
+
+    std::stop_source stop_source;
+    stop_source.request_stop();
+    const everytwins::SampleHashResult cancelled = hasher.Hash(path, bytes.size(), stop_source.get_token());
+    Require(cancelled.status == everytwins::SampleHashStatus::Cancelled, "cancelled sample hashing was not stopped");
+
+    const auto missing_path = fixture.root() / L"missing-sample.bin";
+    const everytwins::SampleHashResult missing = hasher.Hash(missing_path, 0U);
+    Require(missing.status == everytwins::SampleHashStatus::Unavailable, "missing sample file was not classified as unavailable");
+}
+
+void TestSmallFileFullCoverageAndStorageThresholds() {
+    TemporaryFixture fixture;
+    constexpr std::size_t file_size = 1024U;
+    const auto path = fixture.root() / L"small-full-coverage.bin";
+    WriteFixtureBytes(path, MakeFixtureBytes(file_size));
+
+    const everytwins::SampleHashResult sample = everytwins::SampleHasher().Hash(path, file_size);
+    const everytwins::FullHashResult full = everytwins::FullFileHasher().Hash(path, file_size);
+    Require(sample.Succeeded() && full.Succeeded(), "small full-coverage fixture failed");
+    Require(sample.coverage == everytwins::HashCoverage::Full, "small file was not marked as full coverage");
+    Require(sample.bytes_read == file_size, "small file was not read exactly once by the first stage");
+    Require(sample.fingerprint.bytes == full.fingerprint.bytes, "full-coverage fingerprint cannot be reused as a full BLAKE3 digest");
+    Require(
+        everytwins::StorageClassifier::FullReadThreshold(everytwins::StorageClass::LocalNoSeekPenalty) == 4ULL * 1024ULL * 1024ULL,
+        "SSD threshold is incorrect");
+    Require(
+        everytwins::StorageClassifier::FullReadThreshold(everytwins::StorageClass::LocalSeekPenalty) == 32ULL * 1024ULL * 1024ULL,
+        "HDD threshold is incorrect");
+    Require(
+        everytwins::StorageClassifier::FullReadThreshold(everytwins::StorageClass::Network) == 64ULL * 1024ULL * 1024ULL,
+        "network threshold is incorrect");
+    Require(
+        everytwins::StorageClassifier::FullReadThreshold(everytwins::StorageClass::Unknown) == 32ULL * 1024ULL * 1024ULL,
+        "unknown-device threshold is incorrect");
+}
+
+void TestFullBlake3VectorsAndIdentity() {
+    TemporaryFixture fixture;
+    const everytwins::FullFileHasher hasher;
+
+    const auto check_vector = [&](
+        const std::size_t size,
+        const wchar_t* name,
+        const wchar_t* expected_hash) {
+        const auto path = fixture.root() / name;
+        WriteFixtureBytes(path, MakeBlake3FixtureBytes(size));
+        const everytwins::FullHashResult result = hasher.Hash(path, size);
+        Require(result.Succeeded(), "BLAKE3 test vector hashing failed");
+        Require(result.bytes_read == size, "full hash read byte count is incorrect");
+        Require(result.fingerprint.ToHex() == expected_hash, "BLAKE3 test vector did not match the official digest");
+        Require(result.initial_identity.IsSameFileVersion(result.final_identity), "full hash identity did not remain stable");
+    };
+
+    check_vector(
+        0U,
+        L"blake3-empty.bin",
+        L"af1349b9f5f9a1a6a0404dea36dcc9499bcb25c9adc112b7cc9a93cae41f3262");
+    check_vector(
+        1024U,
+        L"blake3-1024.bin",
+        L"42214739f095a406f3fc83deb889744ac00df831c10daa55189b5d121c855af7");
+    check_vector(
+        1025U,
+        L"blake3-1025.bin",
+        L"d00278ae47eb27b34faecf67b4fe263f82d5412916c1ffd97c8cb7fb814b8444");
+    check_vector(
+        2048U,
+        L"blake3-2048.bin",
+        L"e776b6028c7cd22a4d0ba182a8bf62205d2ef576467e838ed6f2529b85fba24a");
+    check_vector(
+        4097U,
+        L"blake3-4097.bin",
+        L"9b4052b38f1c5fc8b1f9ff7ac7b27cd242487b3d890d15c96a1c25b8aa0fb995");
+}
+
+void TestFullHashCancellationAndStaleCandidate() {
+    TemporaryFixture fixture;
+    constexpr std::size_t file_size = 2U * 1024U * 1024U + 333U;
+    const auto path = fixture.root() / L"full-hash-control.bin";
+    WriteFixtureBytes(path, MakeFixtureBytes(file_size));
+
+    everytwins::FullHashOptions options{};
+    options.read_buffer_bytes = 64U * 1024U;
+    const everytwins::FullFileHasher hasher(options);
+    std::uint64_t progress_calls{};
+    const everytwins::FullHashResult completed = hasher.Hash(
+        path,
+        file_size,
+        {},
+        [&progress_calls](const std::uint64_t bytes_read, const std::uint64_t total_bytes) {
+            ++progress_calls;
+            return bytes_read <= total_bytes;
+        });
+    Require(completed.Succeeded(), "full hash control fixture failed");
+    Require(progress_calls > 1U, "full hash progress callback was not incremental");
+
+    std::stop_source stop_source;
+    stop_source.request_stop();
+    const everytwins::FullHashResult cancelled = hasher.Hash(path, file_size, stop_source.get_token());
+    Require(cancelled.status == everytwins::FullHashStatus::Cancelled, "cancelled full hashing was not stopped");
+
+    const everytwins::FullHashResult callback_cancelled = hasher.Hash(
+        path,
+        file_size,
+        {},
+        [](const std::uint64_t bytes_read, const std::uint64_t) { return bytes_read == 0U; });
+    Require(callback_cancelled.status == everytwins::FullHashStatus::Cancelled, "progress callback did not stop full hashing");
+    Require(callback_cancelled.bytes_read == options.read_buffer_bytes, "callback cancellation did not stop after one read");
+
+    const everytwins::FullHashResult stale_size = hasher.Hash(path, file_size - 1U);
+    Require(stale_size.status == everytwins::FullHashStatus::ChangedDuringScan, "stale full-hash size was accepted");
+
+    everytwins::FileMetadata stale_metadata{};
+    stale_metadata.path = path;
+    stale_metadata.size = file_size;
+    stale_metadata.modified_time = FILETIME{};
+    const everytwins::FullHashResult stale_timestamp = hasher.Hash(stale_metadata);
+    Require(stale_timestamp.status == everytwins::FullHashStatus::ChangedDuringScan, "stale full-hash timestamp was accepted");
+
+    const auto missing_path = fixture.root() / L"missing-full-hash.bin";
+    const everytwins::FullHashResult missing = hasher.Hash(missing_path, 0U);
+    Require(missing.status == everytwins::FullHashStatus::Unavailable, "missing full-hash file was not classified as unavailable");
+}
+
+} // namespace
+
+int main() {
+    struct TestCase final {
+        const char* name;
+        void (*run)();
+    };
+    constexpr std::array<TestCase, 14U> tests = {{
+        {"descending grouping", &TestDescendingGrouping},
+        {"ascending grouping", &TestAscendingGrouping},
+        {"input order violation", &TestInputOrderViolation},
+        {"spilled group and cleanup", &TestSpilledGroupAndCleanup},
+        {"spill requires temporary storage", &TestSpillRequiresTemporaryStorage},
+        {"candidate scope boundaries", &TestCandidateScopeBoundaries},
+        {"Everything search expression sort", &TestEverythingSearchExpressionSort},
+        {"connection failure", &TestConnectionFailure},
+        {"invalid candidate callback", &TestInvalidCandidateCallback},
+        {"sample fingerprint windows and identity", &TestSampleFingerprintWindowsAndIdentity},
+        {"sample stale candidate and cancellation", &TestSampleStaleCandidateAndCancellation},
+        {"small full coverage and storage thresholds", &TestSmallFileFullCoverageAndStorageThresholds},
+        {"full BLAKE3 vectors and identity", &TestFullBlake3VectorsAndIdentity},
+        {"full hash cancellation and stale candidate", &TestFullHashCancellationAndStaleCandidate},
+    }};
+
+    std::size_t failures{};
+    for (const TestCase& test : tests) {
+        try {
+            test.run();
+            std::cout << "PASS " << test.name << '\n';
+        } catch (const std::exception& exception) {
+            ++failures;
+            std::cerr << "FAIL " << test.name << ": " << exception.what() << '\n';
+        }
+    }
+
+    if (failures != 0U) {
+        std::cerr << failures << " test(s) failed.\n";
+        return 1;
+    }
+
+    std::cout << "All EveryTwins core tests passed.\n";
+    return 0;
+}

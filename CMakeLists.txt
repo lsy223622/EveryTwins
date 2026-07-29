@@ -2,8 +2,14 @@ cmake_minimum_required(VERSION 3.21)
 
 project(EveryTwins LANGUAGES C CXX)
 
+include(CTest)
+
 if(NOT WIN32)
     message(FATAL_ERROR "EveryTwins is a Windows-only application.")
+endif()
+
+if(MSVC AND CMAKE_SIZEOF_VOID_P EQUAL 8)
+    enable_language(ASM_MASM)
 endif()
 
 set(CMAKE_CXX_STANDARD 20)
@@ -27,26 +33,65 @@ target_compile_definitions(everything_sdk3 PRIVATE
     _UNICODE
 )
 
-add_executable(everytwins_cli
-    src/cli/main.cpp
+add_library(everytwins_blake3 STATIC
+    third_party/blake3/c/blake3.c
+    third_party/blake3/c/blake3_dispatch.c
+    third_party/blake3/c/blake3_portable.c
+    third_party/blake3/c/blake3_avx2_x86-64_windows_msvc.asm
+    third_party/blake3/c/blake3_avx512_x86-64_windows_msvc.asm
+    third_party/blake3/c/blake3_sse2_x86-64_windows_msvc.asm
+    third_party/blake3/c/blake3_sse41_x86-64_windows_msvc.asm
+)
+
+target_include_directories(everytwins_blake3 PUBLIC
+    third_party/blake3/c
+)
+
+target_compile_definitions(everytwins_blake3 PRIVATE
+    BLAKE3_USE_NEON=0
+)
+
+if(MSVC)
+    set_source_files_properties(
+        third_party/blake3/c/blake3.c
+        third_party/blake3/c/blake3_dispatch.c
+        third_party/blake3/c/blake3_portable.c
+        PROPERTIES COMPILE_FLAGS "/W0 /utf-8")
+    set_source_files_properties(
+        third_party/blake3/c/blake3_avx2_x86-64_windows_msvc.asm
+        third_party/blake3/c/blake3_avx512_x86-64_windows_msvc.asm
+        third_party/blake3/c/blake3_sse2_x86-64_windows_msvc.asm
+        third_party/blake3/c/blake3_sse41_x86-64_windows_msvc.asm
+        PROPERTIES LANGUAGE ASM_MASM)
+endif()
+
+add_library(everytwins_core STATIC
+    src/core/file_identity.cpp
     src/core/everything_client.cpp
+    src/core/candidate_scope.cpp
+    src/core/full_hasher.cpp
+    src/core/sample_hasher.cpp
+    src/core/storage_class.cpp
     src/core/size_candidate_group.cpp
     $<TARGET_OBJECTS:everything_sdk3>
 )
 
-target_include_directories(everytwins_cli PRIVATE
+target_include_directories(everytwins_core PUBLIC
     src/core/include
+)
+
+target_include_directories(everytwins_core PRIVATE
     third_party/everything-sdk3/include
 )
 
-target_compile_definitions(everytwins_cli PRIVATE
+target_compile_definitions(everytwins_core PUBLIC
     UNICODE
     _UNICODE
     WIN32_LEAN_AND_MEAN
     NOMINMAX
 )
 
-target_link_libraries(everytwins_cli PRIVATE user32 shell32)
+target_link_libraries(everytwins_core PUBLIC everytwins_blake3 user32 shell32)
 
 if(MSVC)
     # SDK3 is vendored upstream C code. Keep its diagnostics separate so that
@@ -54,7 +99,25 @@ if(MSVC)
     target_compile_options(everything_sdk3 PRIVATE /W0 /utf-8)
     # The SDK source is linked statically. Its public header defaults to
     # dllimport, so the consumer must explicitly make the API decoration empty.
-    target_compile_options(everytwins_cli PRIVATE /DEVERYTHING3_USERAPI= /W4 /wd4201 /permissive- /EHsc /utf-8)
+    target_compile_options(everytwins_core PRIVATE /DEVERYTHING3_USERAPI= /W4 /wd4201 /permissive- /EHsc /utf-8)
 else()
     message(FATAL_ERROR "EveryTwins currently targets the Microsoft C++ toolchain.")
+endif()
+
+add_executable(everytwins_cli
+    src/cli/main.cpp
+)
+
+target_link_libraries(everytwins_cli PRIVATE everytwins_core)
+target_compile_options(everytwins_cli PRIVATE /EHsc /utf-8)
+
+if(BUILD_TESTING)
+    add_executable(everytwins_core_tests
+        tests/core_tests.cpp
+    )
+
+    target_link_libraries(everytwins_core_tests PRIVATE everytwins_core)
+    target_compile_options(everytwins_core_tests PRIVATE /EHsc /utf-8)
+
+    add_test(NAME everytwins_core_tests COMMAND everytwins_core_tests)
 endif()

@@ -28,7 +28,8 @@
       "configurePreset": "vs2022-x64",
       "configuration": "Debug",
       "targets": [
-        "everytwins_cli"
+        "everytwins_cli",
+        "everytwins_core_tests"
       ]
     },
     {
@@ -36,7 +37,8 @@
       "configurePreset": "vs2022-x64",
       "configuration": "Release",
       "targets": [
-        "everytwins_cli"
+        "everytwins_cli",
+        "everytwins_core_tests"
       ]
     }
   ]

@@ -7,18 +7,41 @@ content verification and cleanup decisions.
 
 ## Current implementation status
 
-Milestone 2 is in progress. The repository now contains a C++20 command-line
+Milestone 4 is in progress. The repository now contains a C++20 command-line
 prototype that:
 
 * requires a locally running Everything 1.5 instance;
-* queries `file: size:>=... dupe:size` through the official IPC SDK;
-* asks Everything to return results in size ascending or descending order;
+* queries `file: size:>=... dupe:size-ascending` or
+  `dupe:size-descending` through the official IPC SDK; the explicit `dupe:`
+  direction is required because `dupe:size` defaults to descending and can
+  override the SDK sort request;
+* verifies that each Everything result viewport reports the requested size
+  sort before streaming candidates in size ascending or descending order;
 * rechecks include/exclude path boundaries, skips reparse points, and accepts
   only fixed NTFS/ReFS volumes; and
 * forms and prints same-size candidate groups as the query streams in;
 * bounds each group’s in-memory metadata and spools oversized groups into a
   session-only temporary directory that is cleaned automatically; and
-* does **not** hash, delete, enumerate the filesystem, or provide a GUI yet.
+* uses the official BLAKE3 1.8.5 C implementation with x64 runtime SIMD
+  dispatch and MASM backends;
+* classifies each volume once and uses the `hash.md` thresholds (4 MiB for
+  no-seek-penalty local storage, 32 MiB for seek-penalty/unknown storage, and
+  64 MiB for network storage);
+* reads small files completely once and marks the result `Full`, while large
+  files use five 64 KiB windows (head, quarter, middle, three-quarter, and
+  tail) and mark the result `Sampled`;
+* uses BLAKE3-256 for both stages. Sample digests are domain-separated with
+  the policy/version, file size, and every sample block’s offset and length;
+  full-file digests remain raw BLAKE3-256 and are kept in a distinct full-hash
+  type;
+* checks the same handle’s file identity before and after reads, reuses
+  `Full` results in full mode without a second read, and reports full-hash
+  duplicate groups progressively; and
+* provides `--sample-only` for an explicit candidate-only run.
+
+It does **not** perform strict byte-for-byte comparison, delete, enumerate the
+filesystem, or provide a GUI yet. Use `--metadata-only` for a metadata-only
+Everything smoke test.
 
 The planned GUI is a Win32 native UI inspired by Everything. WPF and WinUI are
 not part of the product direction.
@@ -38,7 +61,7 @@ points. From a normal PowerShell prompt:
 
 ```powershell
 .\scripts\Invoke-Build.ps1 -Configuration Debug
-.\out\build\vs2022-x64\Debug\everytwins_cli.exe --min-size 1GiB --limit 20 --include D:\Photos
+.\out\build\vs2022-x64\Debug\everytwins_cli.exe --metadata-only --min-size 1GiB --limit 20 --include D:\Photos
 ```
 
 To use `cl`, `cmake`, and `ninja` interactively in the current shell, dot-source
@@ -51,8 +74,9 @@ cmake --build --preset build-debug
 ```
 
 See [TESTING.md](TESTING.md) for the default verification boundary. In
-particular, routine checks must not scan without a minimum size, run a strict
-byte comparison, or compute complete-file hashes.
+particular, routine live checks must use `--metadata-only`, must not scan
+without a minimum size, run a strict byte comparison, or compute complete-file
+hashes.
 
 Useful CLI options:
 
@@ -63,6 +87,15 @@ Useful CLI options:
 --ascending
 --limit <count>                    (size groups)
 --max-group-entries <count>        (default: 4096)
+--sample-only                     (do not full-hash large-file sample matches)
+--metadata-only                   (skip sample reads)
+```
+
+Run the disposable core fixture tests with:
+
+```powershell
+. .\scripts\Enter-BuildEnv.ps1
+ctest --test-dir .\out\build\vs2022-x64 -C Debug --output-on-failure
 ```
 
 For product scope, safety guarantees, and later milestones, read
@@ -75,3 +108,7 @@ source for Everything 1.5 named-pipe IPC. It is compiled into EveryTwins, so
 the app does not deploy an SDK DLL; it still requires the user's own Everything
 installation. The client first tries the default instance and then the `1.5a`
 instance used by the alpha release.
+
+`third_party/blake3` contains the official BLAKE3 1.8.5 C sources, Windows x64
+runtime-dispatch code, and the corresponding SSE2, SSE4.1, AVX2, and AVX-512
+MASM backends. See the vendored upstream license files in that directory.

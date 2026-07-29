@@ -1,18 +1,42 @@
 # Development verification policy
 
-The normal verification path is intentionally metadata-only. EveryTwins is
-meant to operate on user files, so a developer must not turn routine checks
-into broad content reads.
+The normal live-Everything verification path is intentionally metadata-only.
+EveryTwins is meant to operate on user files, so a developer must not turn
+routine checks into broad content reads. The local fixture suite may create and
+read disposable files under the system temporary directory.
 
 ## Normal checks
 
 * Static checks, CMake configuration, and compilation are allowed.
 * Unit tests must use disposable fixtures and must not enumerate personal
   directories.
-* A live Everything query must set a positive `--min-size`; use `1GiB` or a
-  higher threshold for ad-hoc manual checks, and use `--limit` to bound output.
-* The current Milestone 1 CLI only retrieves metadata. It does not hash,
-  compare file contents, delete files, or traverse directories itself.
+* A live Everything query must use `--metadata-only` and set a positive
+  `--min-size`; use `1GiB` or a higher threshold for ad-hoc manual checks, and
+  use `--limit` to bound output.
+* The Everything query encodes the requested direction in
+  `dupe:size-ascending` or `dupe:size-descending`; the client also validates
+  the sort metadata returned by every result viewport before accepting it.
+* The CLI uses BLAKE3-256 for both stages. Small files are read completely
+  once and their `Full` result is reused; large files are sampled first and
+  only sample matches are full-hashed. `--sample-only` stops after that first
+  stage. It does not perform strict byte comparison, delete files, or traverse
+  directories itself.
+
+## Fixture tests
+
+After configuring/building with the supplied scripts, run:
+
+```powershell
+. .\scripts\Enter-BuildEnv.ps1
+ctest --test-dir .\out\build\vs2022-x64 -C Debug --output-on-failure
+```
+
+The suite covers size grouping, ordering, singleton discard, oversized-group
+spooling and cleanup, scope boundaries, deterministic SDK3 connection failure,
+five-point sample windows, sample/full coverage, storage thresholds, identity
+checks, stale candidates, cancellation, and missing files, plus official BLAKE3
+vectors, full-hash progress, full-hash identity checks, stale candidates,
+cancellation, and unavailable files.
 
 ## Requires an explicit request
 

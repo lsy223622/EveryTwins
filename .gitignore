@@ -1,4 +1,5 @@
 /planning
+/.codex/config.toml
 
 # CMake and IDE build products.
 /build/

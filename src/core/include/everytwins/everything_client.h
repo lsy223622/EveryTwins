@@ -43,6 +43,13 @@ struct QueryOptions final {
     ScanOrder scan_order{ScanOrder::SizeDescending};
 };
 
+struct EverythingConnectionOptions final {
+    // An empty list preserves product behavior: try the default instance and
+    // then the Everything 1.5a instance. Non-empty lists are useful for
+    // diagnostics and deterministic IPC failure tests.
+    std::vector<std::wstring> instance_names{};
+};
+
 struct FileMetadata final {
     std::filesystem::path path{};
     std::uint64_t size{};
@@ -57,6 +64,7 @@ struct QueryStatistics final {
     std::uint64_t file_result_count{};
     std::uint64_t emitted_candidate_count{};
     std::uint64_t skipped_outside_scope_count{};
+    std::uint64_t skipped_root_result_count{};
     std::uint64_t skipped_reparse_point_count{};
     std::uint64_t skipped_unsupported_volume_count{};
     std::uint64_t skipped_invalid_result_count{};
@@ -88,7 +96,10 @@ public:
     EverythingClient(const EverythingClient&) = delete;
     EverythingClient& operator=(const EverythingClient&) = delete;
 
-    bool Connect(EverythingCapabilities& capabilities, EverythingError& error);
+    bool Connect(
+        EverythingCapabilities& capabilities,
+        EverythingError& error,
+        const EverythingConnectionOptions& options = {});
 
     bool EnumerateSizeDuplicateCandidates(
         const QueryOptions& options,

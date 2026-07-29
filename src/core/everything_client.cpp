@@ -1,4 +1,5 @@
 #include "everytwins/everything_client.h"
+#include "everytwins/candidate_scope.h"
 
 // The official SDK3 source is compiled into this executable. Defining the
 // import macro empty here gives this translation unit ordinary declarations
@@ -7,8 +8,6 @@
 #include <Everything3.h>
 
 #include <algorithm>
-#include <array>
-#include <cwctype>
 #include <limits>
 #include <mutex>
 #include <string_view>
@@ -101,17 +100,7 @@ bool EqualsOrdinalIgnoreCase(const std::wstring_view left, const std::wstring_vi
                TRUE) == CSTR_EQUAL;
 }
 
-bool StartsWithOrdinalIgnoreCase(const std::wstring_view value, const std::wstring_view prefix) {
-    return value.size() >= prefix.size() &&
-           CompareStringOrdinal(
-               value.data(),
-               static_cast<int>(prefix.size()),
-               prefix.data(),
-               static_cast<int>(prefix.size()),
-               TRUE) == CSTR_EQUAL;
-}
-
-std::wstring NormalizePathForComparison(const std::filesystem::path& input) {
+std::wstring ToSearchDirectoryPath(const std::filesystem::path& input) {
     std::wstring value = input.lexically_normal().native();
     std::replace(value.begin(), value.end(), L'/', L'\\');
 
@@ -119,11 +108,6 @@ std::wstring NormalizePathForComparison(const std::filesystem::path& input) {
         value.pop_back();
     }
 
-    return value;
-}
-
-std::wstring ToSearchDirectoryPath(const std::filesystem::path& input) {
-    std::wstring value = NormalizePathForComparison(input);
     if (value.empty()) {
         return value;
     }
@@ -141,52 +125,19 @@ std::wstring QuoteSearchPath(const std::filesystem::path& input) {
     return L"\"" + ToSearchDirectoryPath(input) + L"\"";
 }
 
-bool IsPathWithin(const std::wstring_view candidate, const std::wstring_view root) {
-    if (EqualsOrdinalIgnoreCase(candidate, root)) {
-        return true;
-    }
-
-    std::wstring root_with_separator(root);
-    if (root_with_separator.empty() || root_with_separator.back() != L'\\') {
-        root_with_separator.push_back(L'\\');
-    }
-
-    return StartsWithOrdinalIgnoreCase(candidate, root_with_separator);
-}
-
 class ScopeMatcher final {
 public:
-    explicit ScopeMatcher(const QueryOptions& options) {
-        include_paths_.reserve(options.include_paths.size());
-        for (const auto& path : options.include_paths) {
-            include_paths_.push_back(NormalizePathForComparison(path));
-        }
-
-        exclude_paths_.reserve(options.exclude_paths.size());
-        for (const auto& path : options.exclude_paths) {
-            exclude_paths_.push_back(NormalizePathForComparison(path));
-        }
+    explicit ScopeMatcher(const QueryOptions& options)
+        : candidate_scope_(options) {
     }
 
     [[nodiscard]] bool IsInScope(const std::filesystem::path& candidate_path) const {
-        const std::wstring candidate = NormalizePathForComparison(candidate_path);
-        const bool included = include_paths_.empty() || std::any_of(
-            include_paths_.begin(),
-            include_paths_.end(),
-            [&candidate](const std::wstring& root) { return IsPathWithin(candidate, root); });
-
-        if (!included) {
-            return false;
-        }
-
-        return std::none_of(
-            exclude_paths_.begin(),
-            exclude_paths_.end(),
-            [&candidate](const std::wstring& root) { return IsPathWithin(candidate, root); });
+        return candidate_scope_.IsInScope(candidate_path);
     }
 
     [[nodiscard]] bool IsSupportedLocalVolume(const std::filesystem::path& candidate_path) {
-        const std::wstring candidate = NormalizePathForComparison(candidate_path);
+        std::wstring candidate = candidate_path.lexically_normal().native();
+        std::replace(candidate.begin(), candidate.end(), L'/', L'\\');
         if (candidate.size() < 3U || candidate[1] != L':' || candidate[2] != L'\\') {
             return false;
         }
@@ -220,8 +171,7 @@ public:
     }
 
 private:
-    std::vector<std::wstring> include_paths_{};
-    std::vector<std::wstring> exclude_paths_{};
+    CandidateScope candidate_scope_;
     std::unordered_map<std::wstring, bool> supported_volumes_{};
 };
 
@@ -301,6 +251,34 @@ bool ConfigureSearch(
     return true;
 }
 
+bool HasExpectedSizeSort(
+    const EVERYTHING3_RESULT_LIST* result_list,
+    const ScanOrder expected_order) {
+    if (result_list == nullptr || Everything3_GetResultListSortCount(result_list) == 0U) {
+        return false;
+    }
+
+    const bool expected_ascending = expected_order == ScanOrder::SizeAscending;
+    return Everything3_GetResultListSortPropertyId(result_list, 0U) == EVERYTHING3_PROPERTY_ID_SIZE &&
+           (Everything3_GetResultListSortAscending(result_list, 0U) != FALSE) == expected_ascending;
+}
+
+std::wstring DescribeResultListSort(const EVERYTHING3_RESULT_LIST* result_list) {
+    if (result_list == nullptr) {
+        return L"no result list";
+    }
+
+    const std::size_t sort_count = Everything3_GetResultListSortCount(result_list);
+    if (sort_count == 0U) {
+        return L"no sort";
+    }
+
+    const DWORD property_id = Everything3_GetResultListSortPropertyId(result_list, 0U);
+    const bool ascending = Everything3_GetResultListSortAscending(result_list, 0U) != FALSE;
+    return L"property " + std::to_wstring(property_id) +
+           (ascending ? L" ascending" : L" descending");
+}
+
 } // namespace
 
 bool EverythingVersion::MeetsMinimumRequirement() const noexcept {
@@ -320,7 +298,10 @@ EverythingClient::~EverythingClient() {
     }
 }
 
-bool EverythingClient::Connect(EverythingCapabilities& capabilities, EverythingError& error) {
+bool EverythingClient::Connect(
+    EverythingCapabilities& capabilities,
+    EverythingError& error,
+    const EverythingConnectionOptions& options) {
     std::scoped_lock lock(EverythingSdkMutex());
 
     if (client_ != nullptr) {
@@ -329,32 +310,30 @@ bool EverythingClient::Connect(EverythingCapabilities& capabilities, EverythingE
         capabilities_.reset();
     }
 
-    struct InstanceAttempt final {
-        const wchar_t* name;
-        const wchar_t* display_name;
-    };
-    constexpr std::array<InstanceAttempt, 2U> attempts = {{
-        {nullptr, L"default"},
-        {L"1.5a", L"1.5a"},
-    }};
+    const bool using_default_instance_names = options.instance_names.empty();
+    const std::vector<std::wstring> default_instance_names = {L"", L"1.5a"};
+    const std::vector<std::wstring>& instance_names =
+        options.instance_names.empty() ? default_instance_names : options.instance_names;
 
     DWORD last_error = EVERYTHING3_ERROR_IPC_PIPE_NOT_FOUND;
-    const InstanceAttempt* connected_attempt = nullptr;
+    std::size_t connected_instance_index = instance_names.size();
     EVERYTHING3_CLIENT* connected_client = nullptr;
-    for (const InstanceAttempt& attempt : attempts) {
-        connected_client = Everything3_ConnectW(attempt.name);
+    for (std::size_t index = 0; index < instance_names.size(); ++index) {
+        const wchar_t* instance_name = instance_names[index].empty() ? nullptr : instance_names[index].c_str();
+        connected_client = Everything3_ConnectW(instance_name);
         if (connected_client != nullptr) {
-            connected_attempt = &attempt;
+            connected_instance_index = index;
             break;
         }
         last_error = Everything3_GetLastError();
     }
 
     if (connected_client == nullptr) {
-        const InstanceAttempt* denied_attempt = nullptr;
-        for (const InstanceAttempt& attempt : attempts) {
-            if (ProbeNamedPipeAccess(attempt.name) == ERROR_ACCESS_DENIED) {
-                denied_attempt = &attempt;
+        const std::wstring* denied_attempt = nullptr;
+        for (std::size_t index = 0; index < instance_names.size(); ++index) {
+            const wchar_t* instance_name = instance_names[index].empty() ? nullptr : instance_names[index].c_str();
+            if (ProbeNamedPipeAccess(instance_name) == ERROR_ACCESS_DENIED) {
+                denied_attempt = &instance_names[index];
                 break;
             }
         }
@@ -364,7 +343,7 @@ bool EverythingClient::Connect(EverythingCapabilities& capabilities, EverythingE
                 EverythingErrorCode::IpcUnavailable,
                 ERROR_ACCESS_DENIED,
                 std::wstring(L"Access to the Everything 1.5 named-pipe instance '") +
-                    denied_attempt->display_name +
+                    (denied_attempt->empty() ? std::wstring(L"default") : *denied_attempt) +
                     L"' was denied. Run Everything and EveryTwins under the same Windows user account and privilege level.");
             return false;
         }
@@ -373,7 +352,10 @@ bool EverythingClient::Connect(EverythingCapabilities& capabilities, EverythingE
             EverythingErrorCode::IpcUnavailable,
             last_error,
             DescribeSdkError(last_error) +
-                L" Tried the default and 1.5a instances. Ensure Everything and EveryTwins run under the same Windows user account and privilege level.");
+                (using_default_instance_names
+                     ? L" Tried the default and 1.5a instances."
+                     : L" Tried the configured Everything 1.5 instance names.") +
+                L" Ensure Everything and EveryTwins run under the same Windows user account and privilege level.");
         return false;
     }
 
@@ -400,7 +382,7 @@ bool EverythingClient::Connect(EverythingCapabilities& capabilities, EverythingE
         return false;
     }
 
-    detected.instance_name = connected_attempt->name == nullptr ? L"" : connected_attempt->name;
+    detected.instance_name = instance_names[connected_instance_index];
     detected.supports_modern_dupe = true;
     detected.supports_fast_size_sort =
         Everything3_IsPropertyFastSort(connected_client, EVERYTHING3_PROPERTY_ID_SIZE) != FALSE;
@@ -442,7 +424,12 @@ std::wstring EverythingClient::BuildSearchExpression(const QueryOptions& options
     for (const auto& path : options.exclude_paths) {
         terms.push_back(L"!" + QuoteSearchPath(path));
     }
-    terms.push_back(L"dupe:size");
+    // Everything's dupe:size search function has its own default descending
+    // sort. Its explicit direction suffix is required because the search
+    // function can override Everything3_SetSearchSort.
+    terms.push_back(options.scan_order == ScanOrder::SizeAscending
+        ? L"dupe:size-ascending"
+        : L"dupe:size-descending");
 
     std::wstring expression;
     for (std::size_t index = 0; index < terms.size(); ++index) {
@@ -517,6 +504,24 @@ bool EverythingClient::EnumerateSizeDuplicateCandidates(
         const std::size_t result_count = Everything3_GetResultListCount(result_list);
         const std::size_t viewport_offset = Everything3_GetResultListViewportOffset(result_list);
         const std::size_t viewport_count = Everything3_GetResultListViewportCount(result_list);
+        // An empty query result has no ordering to validate. Non-empty result
+        // lists must report the exact size property and direction requested.
+        if (result_count != 0U && !HasExpectedSizeSort(result_list, options.scan_order)) {
+            const std::wstring actual_sort = DescribeResultListSort(result_list);
+            Everything3_DestroyResultList(result_list);
+            Everything3_DestroySearchState(search_state);
+            std::wstring message = L"Everything returned an unexpected result sort; expected Size ";
+            message += options.scan_order == ScanOrder::SizeAscending ? L"ascending" : L"descending";
+            message += L", got ";
+            message += actual_sort;
+            message += L".";
+            SetError(
+                error,
+                EverythingErrorCode::QueryFailed,
+                EVERYTHING3_OK,
+                std::move(message));
+            return false;
+        }
         if (first_viewport) {
             expected_result_count = result_count;
             statistics.native_result_count = result_count;
@@ -536,6 +541,10 @@ bool EverythingClient::EnumerateSizeDuplicateCandidates(
 
         for (std::size_t index = 0; index < viewport_count; ++index) {
             if (Everything3_IsFolderResult(result_list, index) != FALSE) {
+                continue;
+            }
+            if (Everything3_IsRootResult(result_list, index) != FALSE) {
+                ++statistics.skipped_root_result_count;
                 continue;
             }
 
