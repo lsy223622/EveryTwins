@@ -3,6 +3,7 @@
 #include "everytwins/everything_client.h"
 #include "everytwins/full_hasher.h"
 #include "everytwins/sample_hasher.h"
+#include "everytwins/scan_session.h"
 #include "everytwins/size_candidate_group.h"
 #include "everytwins/storage_class.h"
 
@@ -10,6 +11,8 @@
 
 #include <array>
 #include <atomic>
+#include <chrono>
+#include <condition_variable>
 #include <cstddef>
 #include <cstdint>
 #include <filesystem>
@@ -17,6 +20,7 @@
 #include <iostream>
 #include <limits>
 #include <memory>
+#include <mutex>
 #include <stdexcept>
 #include <string>
 #include <system_error>
@@ -117,6 +121,169 @@ private:
     std::filesystem::path root_{};
 };
 
+class SessionEventCollector final {
+public:
+    void Record(const everytwins::ScanEvent& event) {
+        {
+            std::scoped_lock lock(mutex_);
+            events_.push_back(event);
+        }
+        condition_.notify_all();
+    }
+
+    void WaitForState(const everytwins::ScanState expected, const char* message) {
+        std::unique_lock lock(mutex_);
+        const bool observed = condition_.wait_for(
+            lock,
+            std::chrono::seconds(5),
+            [this, expected] {
+                for (const everytwins::ScanEvent& event : events_) {
+                    if (event.state == expected) {
+                        return true;
+                    }
+                }
+                return false;
+            });
+        Require(observed, message);
+    }
+
+    void WaitForKind(const everytwins::ScanEventKind expected, const char* message) {
+        std::unique_lock lock(mutex_);
+        const bool observed = condition_.wait_for(
+            lock,
+            std::chrono::seconds(5),
+            [this, expected] {
+                for (const everytwins::ScanEvent& event : events_) {
+                    if (event.kind == expected) {
+                        return true;
+                    }
+                }
+                return false;
+            });
+        Require(observed, message);
+    }
+
+    [[nodiscard]] std::vector<everytwins::ScanEvent> Snapshot() const {
+        std::scoped_lock lock(mutex_);
+        return events_;
+    }
+
+private:
+    mutable std::mutex mutex_{};
+    std::condition_variable condition_{};
+    std::vector<everytwins::ScanEvent> events_{};
+};
+
+class EnumerationGate final {
+public:
+    void ArriveAndWait(const std::stop_token stop_token) {
+        std::unique_lock lock(mutex_);
+        reached_ = true;
+        condition_.notify_all();
+        while (!released_ && !stop_token.stop_requested()) {
+            condition_.wait_for(lock, std::chrono::milliseconds(10));
+        }
+    }
+
+    void WaitUntilReached(const char* message) {
+        std::unique_lock lock(mutex_);
+        const bool reached = condition_.wait_for(lock, std::chrono::seconds(5), [this] {
+            return reached_;
+        });
+        Require(reached, message);
+    }
+
+    void Release() {
+        {
+            std::scoped_lock lock(mutex_);
+            released_ = true;
+        }
+        condition_.notify_all();
+    }
+
+private:
+    std::mutex mutex_{};
+    std::condition_variable condition_{};
+    bool reached_{};
+    bool released_{};
+};
+
+bool EmitFixtureCandidates(
+    const std::vector<everytwins::FileMetadata>& candidates,
+    const everytwins::CandidateCallback& on_candidate,
+    const std::stop_token stop_token,
+    everytwins::QueryStatistics& statistics) {
+    statistics.native_result_count = static_cast<std::uint64_t>(candidates.size());
+    statistics.file_result_count = static_cast<std::uint64_t>(candidates.size());
+    for (const everytwins::FileMetadata& candidate : candidates) {
+        if (stop_token.stop_requested()) {
+            statistics.callback_stopped = true;
+            return true;
+        }
+        if (!on_candidate(candidate)) {
+            statistics.callback_stopped = true;
+            return true;
+        }
+        ++statistics.emitted_candidate_count;
+    }
+    return true;
+}
+
+everytwins::ScanStatistics RunFixtureSession(
+    everytwins::ScanOptions options,
+    const std::vector<everytwins::FileMetadata>& candidates,
+    SessionEventCollector& events) {
+    everytwins::ScanSession session(
+        std::move(options),
+        [&events](const everytwins::ScanEvent& event) {
+            events.Record(event);
+        },
+        [candidates](
+            const everytwins::QueryOptions&,
+            const everytwins::CandidateCallback& on_candidate,
+            const std::stop_token stop_token,
+            everytwins::QueryStatistics& statistics,
+            everytwins::EverythingError&) {
+            return EmitFixtureCandidates(candidates, on_candidate, stop_token, statistics);
+        });
+    Require(session.Start(), "fixture session did not start");
+    events.WaitForKind(everytwins::ScanEventKind::Completed, "fixture session did not publish completion");
+    Require(session.state() == everytwins::ScanState::Completed, "fixture session finished in the wrong state");
+    return session.statistics();
+}
+
+bool ContainsState(
+    const std::vector<everytwins::ScanEvent>& events,
+    const everytwins::ScanState expected) {
+    for (const everytwins::ScanEvent& event : events) {
+        if (event.state == expected) {
+            return true;
+        }
+    }
+    return false;
+}
+
+bool ContainsKind(
+    const std::vector<everytwins::ScanEvent>& events,
+    const everytwins::ScanEventKind expected) {
+    for (const everytwins::ScanEvent& event : events) {
+        if (event.kind == expected) {
+            return true;
+        }
+    }
+    return false;
+}
+
+std::shared_ptr<const everytwins::DuplicateGroup> FirstDuplicateGroup(
+    const std::vector<everytwins::ScanEvent>& events) {
+    for (const everytwins::ScanEvent& event : events) {
+        if (event.duplicate_group) {
+            return event.duplicate_group;
+        }
+    }
+    return {};
+}
+
 std::size_t CountDirectoryEntries(const std::filesystem::path& directory) {
     std::error_code error;
     std::size_t count{};
@@ -141,6 +308,30 @@ void WriteFixtureBytes(
             static_cast<std::streamsize>(bytes.size()));
     }
     Require(static_cast<bool>(stream), "could not write a disposable sample file");
+}
+
+everytwins::FileMetadata SnapshotFixtureCandidate(
+    const std::filesystem::path& path,
+    const std::size_t query_sequence) {
+    WIN32_FILE_ATTRIBUTE_DATA attributes{};
+    Require(
+        ::GetFileAttributesExW(
+            path.c_str(),
+            GetFileExInfoStandard,
+            &attributes) != FALSE,
+        "could not snapshot a disposable candidate file");
+
+    ULARGE_INTEGER file_size{};
+    file_size.LowPart = attributes.nFileSizeLow;
+    file_size.HighPart = attributes.nFileSizeHigh;
+
+    everytwins::FileMetadata candidate{};
+    candidate.path = path;
+    candidate.size = file_size.QuadPart;
+    candidate.modified_time = attributes.ftLastWriteTime;
+    candidate.attributes = attributes.dwFileAttributes;
+    candidate.query_sequence = query_sequence;
+    return candidate;
 }
 
 std::vector<std::uint8_t> MakeFixtureBytes(const std::size_t size) {
@@ -668,6 +859,363 @@ void TestByteComparisonAndIdentity() {
         "byte comparison accepted a candidate changed after full hashing");
 }
 
+void TestScanSessionFixtureLifecycleAndTemporaryCleanup() {
+    TemporaryFixture fixture;
+    SessionEventCollector events;
+    const std::vector<everytwins::FileMetadata> candidates = {
+        MakeCandidate(4096U, L"D:\\fixture\\metadata-a.bin", 0U),
+        MakeCandidate(4096U, L"D:\\fixture\\metadata-b.bin", 1U),
+        MakeCandidate(4096U, L"D:\\fixture\\metadata-c.bin", 2U),
+        MakeCandidate(1024U, L"D:\\fixture\\metadata-singleton.bin", 3U),
+    };
+
+    everytwins::ScanOptions options{};
+    options.query.minimum_size_bytes = 0U;
+    options.max_in_memory_group_entries = 1U;
+    options.verification_mode = everytwins::VerificationMode::MetadataOnly;
+    options.temporary_storage_base_directory = fixture.root();
+
+    {
+        everytwins::ScanSession session(
+            options,
+            [&events](const everytwins::ScanEvent& event) {
+                events.Record(event);
+            },
+            [candidates](
+                const everytwins::QueryOptions&,
+                const everytwins::CandidateCallback& on_candidate,
+                const std::stop_token stop_token,
+                everytwins::QueryStatistics& statistics,
+                everytwins::EverythingError&) {
+                return EmitFixtureCandidates(candidates, on_candidate, stop_token, statistics);
+            });
+        Require(session.Start(), "fixture session did not start");
+        events.WaitForState(everytwins::ScanState::Completed, "fixture session did not complete");
+
+        const everytwins::ScanStatistics statistics = session.statistics();
+        Require(statistics.query.emitted_candidate_count == candidates.size(), "fixture query count is incorrect");
+        Require(statistics.grouping.spilled_group_count == 1U, "fixture session did not spill the oversized group");
+        Require(statistics.metadata_candidate_groups == 1U, "fixture session did not emit the metadata candidate group");
+        Require(statistics.metadata_candidate_files == 3U, "fixture session emitted the wrong metadata candidate files");
+        Require(session.state() == everytwins::ScanState::Completed, "fixture session finished in the wrong state");
+    }
+
+    const std::vector<everytwins::ScanEvent> observed = events.Snapshot();
+    Require(ContainsState(observed, everytwins::ScanState::Discovering), "fixture session did not publish discovery");
+    Require(ContainsState(observed, everytwins::ScanState::Scanning), "fixture session did not publish scanning");
+    Require(ContainsKind(observed, everytwins::ScanEventKind::Progress), "fixture session did not publish progress");
+    Require(ContainsKind(observed, everytwins::ScanEventKind::DuplicateConfirmed), "fixture session did not publish a group");
+    Require(ContainsKind(observed, everytwins::ScanEventKind::Completed), "fixture session did not publish completion");
+
+    bool observed_metadata_group{};
+    for (const everytwins::ScanEvent& event : observed) {
+        if (event.duplicate_group) {
+            Require(
+                event.duplicate_group->verification == everytwins::DuplicateVerification::SameSizeCandidate,
+                "metadata session group used the wrong verification label");
+            Require(event.duplicate_group->files.size() == 3U, "metadata session group has the wrong file count");
+            observed_metadata_group = true;
+        }
+    }
+    Require(observed_metadata_group, "fixture session group payload was missing");
+    Require(
+        CountDirectoryEntries(fixture.root() / L"EveryTwins") == 0U,
+        "session temporary storage was not cleaned up");
+}
+
+void TestScanSessionFixtureFailure() {
+    SessionEventCollector events;
+    everytwins::ScanOptions options{};
+    options.verification_mode = everytwins::VerificationMode::MetadataOnly;
+    everytwins::ScanSession session(
+        options,
+        [&events](const everytwins::ScanEvent& event) {
+            events.Record(event);
+        },
+        [](
+            const everytwins::QueryOptions&,
+            const everytwins::CandidateCallback&,
+            const std::stop_token,
+            everytwins::QueryStatistics&,
+            everytwins::EverythingError& error) {
+            error.code = everytwins::EverythingErrorCode::IpcUnavailable;
+            error.message = L"Fixture source is unavailable.";
+            return false;
+        });
+    Require(session.Start(), "failing fixture session did not start");
+    events.WaitForState(everytwins::ScanState::Failed, "failing fixture session did not fail");
+    events.WaitForKind(everytwins::ScanEventKind::Failed, "failing fixture session did not publish failure");
+
+    const std::vector<everytwins::ScanEvent> observed = events.Snapshot();
+    Require(session.state() == everytwins::ScanState::Failed, "failing fixture session has the wrong state");
+    Require(ContainsKind(observed, everytwins::ScanEventKind::Failed), "failing fixture session did not publish failure");
+    bool observed_message{};
+    for (const everytwins::ScanEvent& event : observed) {
+        if (event.kind == everytwins::ScanEventKind::Failed &&
+            event.message == L"Fixture source is unavailable.") {
+            observed_message = true;
+        }
+    }
+    Require(observed_message, "failing fixture session lost the source error message");
+}
+
+void TestScanSessionFixturePauseAndResume() {
+    TemporaryFixture fixture;
+    SessionEventCollector events;
+    EnumerationGate gate;
+    const std::vector<everytwins::FileMetadata> candidates = {
+        MakeCandidate(2048U, L"D:\\fixture\\pause-a.bin", 0U),
+        MakeCandidate(2048U, L"D:\\fixture\\pause-b.bin", 1U),
+        MakeCandidate(1024U, L"D:\\fixture\\pause-singleton.bin", 2U),
+    };
+
+    everytwins::ScanOptions options{};
+    options.query.minimum_size_bytes = 0U;
+    options.verification_mode = everytwins::VerificationMode::MetadataOnly;
+    options.temporary_storage_base_directory = fixture.root();
+    everytwins::ScanSession session(
+        options,
+        [&events](const everytwins::ScanEvent& event) {
+            events.Record(event);
+        },
+        [&gate, candidates](
+            const everytwins::QueryOptions&,
+            const everytwins::CandidateCallback& on_candidate,
+            const std::stop_token stop_token,
+            everytwins::QueryStatistics& statistics,
+            everytwins::EverythingError&) {
+            statistics.native_result_count = static_cast<std::uint64_t>(candidates.size());
+            statistics.file_result_count = static_cast<std::uint64_t>(candidates.size());
+            for (std::size_t index = 0U; index < 2U; ++index) {
+                if (!on_candidate(candidates[index])) {
+                    statistics.callback_stopped = true;
+                    return true;
+                }
+                ++statistics.emitted_candidate_count;
+            }
+            gate.ArriveAndWait(stop_token);
+            if (stop_token.stop_requested()) {
+                statistics.callback_stopped = true;
+                return true;
+            }
+            if (!on_candidate(candidates[2])) {
+                statistics.callback_stopped = true;
+                return true;
+            }
+            ++statistics.emitted_candidate_count;
+            return true;
+        });
+    Require(session.Start(), "pausable fixture session did not start");
+    gate.WaitUntilReached("pausable fixture source did not reach the pause boundary");
+
+    session.RequestPause();
+    gate.Release();
+    events.WaitForState(everytwins::ScanState::Paused, "fixture session did not pause at the candidate boundary");
+    Require(session.state() == everytwins::ScanState::Paused, "fixture session pause state was not retained");
+
+    session.Resume();
+    events.WaitForState(everytwins::ScanState::Completed, "fixture session did not complete after resume");
+    const std::vector<everytwins::ScanEvent> observed = events.Snapshot();
+    Require(ContainsState(observed, everytwins::ScanState::Paused), "fixture pause event was missing");
+    Require(ContainsState(observed, everytwins::ScanState::Completed), "fixture resume completion was missing");
+    Require(ContainsKind(observed, everytwins::ScanEventKind::DuplicateConfirmed), "fixture resume did not process the pending group");
+}
+
+void TestScanSessionFixtureCancellation() {
+    TemporaryFixture fixture;
+    SessionEventCollector events;
+    EnumerationGate gate;
+    const std::vector<everytwins::FileMetadata> candidates = {
+        MakeCandidate(2048U, L"D:\\fixture\\cancel-a.bin", 0U),
+        MakeCandidate(2048U, L"D:\\fixture\\cancel-b.bin", 1U),
+        MakeCandidate(1024U, L"D:\\fixture\\cancel-singleton.bin", 2U),
+    };
+
+    everytwins::ScanOptions options{};
+    options.query.minimum_size_bytes = 0U;
+    options.verification_mode = everytwins::VerificationMode::MetadataOnly;
+    options.temporary_storage_base_directory = fixture.root();
+    everytwins::ScanSession session(
+        options,
+        [&events](const everytwins::ScanEvent& event) {
+            events.Record(event);
+        },
+        [&gate, candidates](
+            const everytwins::QueryOptions&,
+            const everytwins::CandidateCallback& on_candidate,
+            const std::stop_token stop_token,
+            everytwins::QueryStatistics& statistics,
+            everytwins::EverythingError&) {
+            statistics.native_result_count = static_cast<std::uint64_t>(candidates.size());
+            statistics.file_result_count = static_cast<std::uint64_t>(candidates.size());
+            for (std::size_t index = 0U; index < 2U; ++index) {
+                if (!on_candidate(candidates[index])) {
+                    statistics.callback_stopped = true;
+                    return true;
+                }
+                ++statistics.emitted_candidate_count;
+            }
+            gate.ArriveAndWait(stop_token);
+            if (stop_token.stop_requested()) {
+                statistics.callback_stopped = true;
+                return true;
+            }
+            if (!on_candidate(candidates[2])) {
+                statistics.callback_stopped = true;
+                return true;
+            }
+            ++statistics.emitted_candidate_count;
+            return true;
+        });
+    Require(session.Start(), "cancellable fixture session did not start");
+    gate.WaitUntilReached("cancellable fixture source did not reach the stop boundary");
+
+    session.RequestStop();
+    gate.Release();
+    events.WaitForState(everytwins::ScanState::Cancelled, "fixture session did not enter cancelled state");
+    const std::vector<everytwins::ScanEvent> observed = events.Snapshot();
+    Require(session.state() == everytwins::ScanState::Cancelled, "fixture cancellation state was not retained");
+    Require(ContainsState(observed, everytwins::ScanState::Cancelling), "fixture cancellation did not publish cancelling");
+    Require(ContainsKind(observed, everytwins::ScanEventKind::Completed), "fixture cancellation did not publish terminal completion");
+    Require(!ContainsKind(observed, everytwins::ScanEventKind::DuplicateConfirmed), "fixture cancellation emitted a pending group");
+}
+
+void TestScanSessionFixtureSmallFileVerificationModes() {
+    TemporaryFixture fixture;
+    const auto left_path = fixture.root() / L"left" / L"duplicate.bin";
+    const auto right_path = fixture.root() / L"right" / L"duplicate.bin";
+    const auto other_path = fixture.root() / L"other" / L"different-name.bin";
+    std::error_code error;
+    std::filesystem::create_directories(left_path.parent_path(), error);
+    Require(!error, "could not create the first disposable session directory");
+    std::filesystem::create_directories(right_path.parent_path(), error);
+    Require(!error, "could not create the second disposable session directory");
+    std::filesystem::create_directories(other_path.parent_path(), error);
+    Require(!error, "could not create the third disposable session directory");
+
+    constexpr std::size_t file_size = 1024U;
+    const std::vector<std::uint8_t> bytes = MakeFixtureBytes(file_size);
+    WriteFixtureBytes(left_path, bytes);
+    WriteFixtureBytes(right_path, bytes);
+    WriteFixtureBytes(other_path, bytes);
+    const std::vector<everytwins::FileMetadata> candidates = {
+        SnapshotFixtureCandidate(left_path, 0U),
+        SnapshotFixtureCandidate(right_path, 1U),
+        SnapshotFixtureCandidate(other_path, 2U),
+    };
+
+    const auto make_options = [&fixture](const everytwins::VerificationMode mode) {
+        everytwins::ScanOptions options{};
+        options.query.minimum_size_bytes = 0U;
+        options.verification_mode = mode;
+        options.require_matching_file_names = true;
+        options.temporary_storage_base_directory = fixture.root();
+        return options;
+    };
+
+    SessionEventCollector sample_events;
+    const everytwins::ScanStatistics sample_statistics = RunFixtureSession(
+        make_options(everytwins::VerificationMode::SampleHashOnly),
+        candidates,
+        sample_events);
+    const auto sample_group = FirstDuplicateGroup(sample_events.Snapshot());
+    Require(sample_statistics.sample_files_hashed == 3U, "sample mode did not hash every small fixture file");
+    Require(sample_statistics.sample_matched_groups == 1U, "same-name filter did not partition sample groups");
+    Require(sample_statistics.sample_matched_candidates == 2U, "sample mode matched the wrong candidate count");
+    Require(sample_statistics.full_hash_files_hashed == 0U, "sample mode unexpectedly ran a second full hash");
+    Require(sample_statistics.confirmed_duplicate_groups == 1U, "sample mode did not confirm the full-coverage group");
+    Require(
+        sample_group && sample_group->verification == everytwins::DuplicateVerification::FullBlake3,
+        "small sample mode did not reuse its complete BLAKE3 result");
+    Require(sample_group->files.size() == 2U, "small sample mode ignored same-file-name filtering");
+
+    SessionEventCollector full_events;
+    const everytwins::ScanStatistics full_statistics = RunFixtureSession(
+        make_options(everytwins::VerificationMode::FullBlake3),
+        candidates,
+        full_events);
+    const auto full_group = FirstDuplicateGroup(full_events.Snapshot());
+    Require(full_statistics.sample_files_hashed == 3U, "full mode did not run the first-stage hash");
+    Require(full_statistics.full_hash_reused == 2U, "full mode did not reuse small-file complete coverage");
+    Require(full_statistics.full_hash_files_hashed == 0U, "full mode re-read small complete-coverage files");
+    Require(
+        full_group && full_group->verification == everytwins::DuplicateVerification::FullBlake3,
+        "full mode did not publish a BLAKE3-confirmed group");
+    Require(full_group->files.size() == 2U, "full mode emitted the wrong same-name group");
+
+    SessionEventCollector byte_events;
+    const everytwins::ScanStatistics byte_statistics = RunFixtureSession(
+        make_options(everytwins::VerificationMode::ByteForByte),
+        candidates,
+        byte_events);
+    const auto byte_group = FirstDuplicateGroup(byte_events.Snapshot());
+    Require(
+        byte_statistics.sample_files_hashed == 0U,
+        "strict mode sampled small files instead of comparing them directly");
+    Require(byte_statistics.full_hash_files_hashed == 0U, "strict mode unexpectedly ran a full BLAKE3 hash");
+    Require(byte_statistics.byte_comparison_attempts == 1U, "strict mode did not compare the same-name small-file pair");
+    Require(byte_statistics.byte_comparison_bytes == file_size, "strict small-file comparison read the wrong byte count");
+    Require(
+        byte_group && byte_group->verification == everytwins::DuplicateVerification::ByteForByte,
+        "strict mode did not publish a byte-confirmed group");
+    Require(byte_group->files.size() == 2U, "strict mode emitted the wrong same-name group");
+}
+
+void TestScanSessionFixtureLargeFileVerificationPipelines() {
+    TemporaryFixture fixture;
+    const auto first_path = fixture.root() / L"large-first.bin";
+    const auto second_path = fixture.root() / L"large-second.bin";
+    const std::uint64_t file_size = everytwins::StorageClassifier::FullReadThreshold(
+        everytwins::StorageClassifier::Classify(first_path)) + 1U;
+    const std::vector<std::uint8_t> bytes = MakeFixtureBytes(static_cast<std::size_t>(file_size));
+    WriteFixtureBytes(first_path, bytes);
+    WriteFixtureBytes(second_path, bytes);
+    const std::vector<everytwins::FileMetadata> candidates = {
+        SnapshotFixtureCandidate(first_path, 0U),
+        SnapshotFixtureCandidate(second_path, 1U),
+    };
+
+    const auto make_options = [&fixture](const everytwins::VerificationMode mode) {
+        everytwins::ScanOptions options{};
+        options.query.minimum_size_bytes = 0U;
+        options.verification_mode = mode;
+        options.temporary_storage_base_directory = fixture.root();
+        return options;
+    };
+
+    SessionEventCollector full_events;
+    const everytwins::ScanStatistics full_statistics = RunFixtureSession(
+        make_options(everytwins::VerificationMode::FullBlake3),
+        candidates,
+        full_events);
+    const auto full_group = FirstDuplicateGroup(full_events.Snapshot());
+    Require(full_statistics.sample_files_hashed == 2U, "large full mode did not sample both candidates first");
+    Require(full_statistics.full_hash_files_hashed == 2U, "large full mode did not fully hash sample matches");
+    Require(
+        full_statistics.full_hash_reused == 0U,
+        "large full mode misclassified sampled candidates as complete coverage");
+    Require(
+        full_statistics.full_hash_bytes_read == file_size * 2U,
+        "large full mode read the wrong full-hash byte count");
+    Require(
+        full_group && full_group->verification == everytwins::DuplicateVerification::FullBlake3,
+        "large full mode did not publish a BLAKE3-confirmed group");
+
+    SessionEventCollector byte_events;
+    const everytwins::ScanStatistics byte_statistics = RunFixtureSession(
+        make_options(everytwins::VerificationMode::ByteForByte),
+        candidates,
+        byte_events);
+    const auto byte_group = FirstDuplicateGroup(byte_events.Snapshot());
+    Require(byte_statistics.sample_files_hashed == 2U, "large strict mode did not sample both candidates first");
+    Require(byte_statistics.full_hash_files_hashed == 0U, "large strict mode unexpectedly ran full BLAKE3 hashing");
+    Require(byte_statistics.byte_comparison_attempts == 1U, "large strict mode did not compare the sample-matched pair");
+    Require(byte_statistics.byte_comparison_bytes == file_size, "large strict mode compared the wrong byte count");
+    Require(
+        byte_group && byte_group->verification == everytwins::DuplicateVerification::ByteForByte,
+        "large strict mode did not publish a byte-confirmed group");
+}
+
 } // namespace
 
 int main() {
@@ -675,7 +1223,7 @@ int main() {
         const char* name;
         void (*run)();
     };
-    constexpr std::array<TestCase, 15U> tests = {{
+    constexpr std::array<TestCase, 21U> tests = {{
         {"descending grouping", &TestDescendingGrouping},
         {"ascending grouping", &TestAscendingGrouping},
         {"input order violation", &TestInputOrderViolation},
@@ -691,6 +1239,12 @@ int main() {
         {"full BLAKE3 vectors and identity", &TestFullBlake3VectorsAndIdentity},
         {"full hash cancellation and stale candidate", &TestFullHashCancellationAndStaleCandidate},
         {"byte comparison and identity", &TestByteComparisonAndIdentity},
+        {"scan session fixture lifecycle and cleanup", &TestScanSessionFixtureLifecycleAndTemporaryCleanup},
+        {"scan session fixture failure", &TestScanSessionFixtureFailure},
+        {"scan session fixture pause and resume", &TestScanSessionFixturePauseAndResume},
+        {"scan session fixture cancellation", &TestScanSessionFixtureCancellation},
+        {"scan session small-file verification modes", &TestScanSessionFixtureSmallFileVerificationModes},
+        {"scan session large-file verification pipelines", &TestScanSessionFixtureLargeFileVerificationPipelines},
     }};
 
     std::size_t failures{};

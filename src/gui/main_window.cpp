@@ -7,14 +7,18 @@
 #include <uxtheme.h>
 
 #include <algorithm>
+#include <array>
 #include <cctype>
+#include <condition_variable>
 #include <cstdint>
 #include <cwctype>
+#include <deque>
 #include <exception>
 #include <filesystem>
 #include <iterator>
 #include <limits>
 #include <memory>
+#include <mutex>
 #include <optional>
 #include <string>
 #include <string_view>
@@ -25,8 +29,17 @@ namespace everytwins::gui {
 namespace {
 
 constexpr wchar_t kWindowClassName[] = L"EveryTwins.MainWindow";
+constexpr wchar_t kRangeEditorWindowClassName[] = L"EveryTwins.RangeEditor";
 constexpr wchar_t kWindowTitle[] = L"EveryTwins";
 constexpr UINT kScanEventMessage = WM_APP + 101U;
+constexpr UINT kRangeEditorResultMessage = WM_APP + 102U;
+constexpr UINT_PTR kScanEventDrainTimer = 1U;
+constexpr std::size_t kMaximumPendingScanEvents = 256U;
+constexpr std::size_t kScanEventDrainBatchSize = 32U;
+
+// The range editor is a separately created native window, so the standard
+// message loop needs this handle to provide dialog-style Tab and Escape keys.
+HWND g_active_range_editor{};
 
 constexpr int kCommandScanStart = 1001;
 constexpr int kCommandScanPause = 1002;
@@ -40,10 +53,14 @@ constexpr int kControlScanOrder = 2005;
 constexpr int kControlResults = 2006;
 constexpr int kControlVerificationMode = 2007;
 constexpr int kControlMatchFileName = 2008;
+constexpr int kControlEditRange = 2009;
 
-struct ScanEventMessage final {
-    ScanEvent event{};
-};
+constexpr int kRangeIncludeList = 3001;
+constexpr int kRangeExcludeList = 3002;
+constexpr int kRangeIncludeBrowse = 3003;
+constexpr int kRangeExcludeBrowse = 3004;
+constexpr int kRangeIncludeRemove = 3005;
+constexpr int kRangeExcludeRemove = 3006;
 
 struct ResultColumnSpec final {
     const wchar_t* title;
@@ -140,6 +157,13 @@ constexpr ResultColumnSpec kResultColumns[] = {
     return buffer;
 }
 
+[[nodiscard]] std::uint64_t SaturatingAdd(
+    const std::uint64_t left,
+    const std::uint64_t right) {
+    const std::uint64_t maximum = (std::numeric_limits<std::uint64_t>::max)();
+    return right > maximum - left ? maximum : left + right;
+}
+
 [[nodiscard]] std::wstring WindowText(const HWND window) {
     const int length = GetWindowTextLengthW(window);
     if (length <= 0) {
@@ -150,6 +174,428 @@ constexpr ResultColumnSpec kResultColumns[] = {
     value.resize(static_cast<std::size_t>(length));
     return value;
 }
+
+struct RangeEditorResult final {
+    std::vector<std::filesystem::path> include_paths{};
+    std::vector<std::filesystem::path> exclude_paths{};
+};
+
+class RangeEditorDialog final {
+public:
+    RangeEditorDialog(
+        const HWND owner,
+        const std::vector<std::filesystem::path>& include_paths,
+        const std::vector<std::filesystem::path>& exclude_paths)
+        : owner_(owner),
+          include_paths_(include_paths),
+          exclude_paths_(exclude_paths) {
+    }
+
+    ~RangeEditorDialog() {
+        if (ui_font_ != nullptr) {
+            DeleteObject(ui_font_);
+        }
+    }
+
+    [[nodiscard]] HWND window() const noexcept {
+        return window_;
+    }
+
+    [[nodiscard]] bool Create() {
+        WNDCLASSEXW window_class{};
+        window_class.cbSize = sizeof(window_class);
+        window_class.style = CS_HREDRAW | CS_VREDRAW;
+        window_class.lpfnWndProc = WindowProcedure;
+        window_class.hInstance = GetModuleHandleW(nullptr);
+        window_class.hCursor = LoadCursorW(nullptr, IDC_ARROW);
+        window_class.hbrBackground = reinterpret_cast<HBRUSH>(COLOR_WINDOW + 1);
+        window_class.lpszClassName = kRangeEditorWindowClassName;
+        if (RegisterClassExW(&window_class) == 0 && GetLastError() != ERROR_CLASS_ALREADY_EXISTS) {
+            return false;
+        }
+
+        const UINT dpi = GetDpiForWindow(owner_);
+        UpdateUiFont(dpi);
+        window_ = CreateWindowExW(
+            WS_EX_DLGMODALFRAME | WS_EX_CONTROLPARENT,
+            kRangeEditorWindowClassName,
+            L"编辑扫描范围",
+            WS_CAPTION | WS_SYSMENU | WS_THICKFRAME | WS_CLIPCHILDREN,
+            CW_USEDEFAULT,
+            CW_USEDEFAULT,
+            ScaleForDpi(620, dpi),
+            ScaleForDpi(500, dpi),
+            owner_,
+            nullptr,
+            GetModuleHandleW(nullptr),
+            this);
+        if (window_ == nullptr) {
+            return false;
+        }
+        g_active_range_editor = window_;
+        EnableWindow(owner_, FALSE);
+        ShowWindow(window_, SW_SHOW);
+        UpdateWindow(window_);
+        return true;
+    }
+
+private:
+    static LRESULT CALLBACK WindowProcedure(
+        const HWND window,
+        const UINT message,
+        const WPARAM w_param,
+        const LPARAM l_param) {
+        RangeEditorDialog* self = reinterpret_cast<RangeEditorDialog*>(
+            GetWindowLongPtrW(window, GWLP_USERDATA));
+        if (message == WM_NCCREATE) {
+            const auto* create = reinterpret_cast<const CREATESTRUCTW*>(l_param);
+            self = static_cast<RangeEditorDialog*>(create->lpCreateParams);
+            SetWindowLongPtrW(window, GWLP_USERDATA, reinterpret_cast<LONG_PTR>(self));
+            self->window_ = window;
+        }
+        return self != nullptr ? self->HandleMessage(message, w_param, l_param)
+                               : DefWindowProcW(window, message, w_param, l_param);
+    }
+
+    LRESULT HandleMessage(const UINT message, const WPARAM w_param, const LPARAM l_param) {
+        switch (message) {
+        case WM_CREATE:
+            return CreateControls() ? 0 : -1;
+        case WM_SIZE:
+            LayoutControls();
+            return 0;
+        case WM_GETMINMAXINFO: {
+            auto* min_max = reinterpret_cast<MINMAXINFO*>(l_param);
+            const UINT dpi = GetDpiForWindow(window_);
+            min_max->ptMinTrackSize.x = ScaleForDpi(460, dpi);
+            min_max->ptMinTrackSize.y = ScaleForDpi(390, dpi);
+            return 0;
+        }
+        case WM_DPICHANGED: {
+            UpdateUiFont(HIWORD(w_param));
+            const auto* suggested = reinterpret_cast<const RECT*>(l_param);
+            SetWindowPos(
+                window_,
+                nullptr,
+                suggested->left,
+                suggested->top,
+                suggested->right - suggested->left,
+                suggested->bottom - suggested->top,
+                SWP_NOZORDER | SWP_NOACTIVATE);
+            LayoutControls();
+            return 0;
+        }
+        case WM_COMMAND:
+            HandleCommand(LOWORD(w_param));
+            return 0;
+        case WM_NOTIFY:
+            return HandleNotify(reinterpret_cast<NMHDR*>(l_param));
+        case WM_CTLCOLORSTATIC:
+            SetBkMode(reinterpret_cast<HDC>(w_param), TRANSPARENT);
+            SetTextColor(reinterpret_cast<HDC>(w_param), GetSysColor(COLOR_WINDOWTEXT));
+            return reinterpret_cast<LRESULT>(GetSysColorBrush(COLOR_WINDOW));
+        case WM_CTLCOLORBTN:
+            // The themed Windows 11 button leaves its rounded corners to the
+            // parent brush. Avoid the classic gray rectangle showing below it.
+            return reinterpret_cast<LRESULT>(GetSysColorBrush(COLOR_WINDOW));
+        case WM_CLOSE:
+            DestroyWindow(window_);
+            return 0;
+        case WM_NCDESTROY:
+            CompleteAndDestroy();
+            return 0;
+        default:
+            break;
+        }
+        return DefWindowProcW(window_, message, w_param, l_param);
+    }
+
+    [[nodiscard]] bool CreateControls() {
+        const auto create = [&](const wchar_t* class_name, const wchar_t* text, const DWORD style, const int id, const DWORD extended_style = 0) {
+            const HWND control = CreateWindowExW(
+                extended_style,
+                class_name,
+                text,
+                WS_CHILD | WS_VISIBLE | style,
+                0,
+                0,
+                0,
+                0,
+                window_,
+                reinterpret_cast<HMENU>(static_cast<INT_PTR>(id)),
+                nullptr,
+                nullptr);
+            if (control != nullptr && ui_font_ != nullptr) {
+                SendMessageW(control, WM_SETFONT, reinterpret_cast<WPARAM>(ui_font_), TRUE);
+            }
+            return control;
+        };
+
+        include_label_ = create(L"STATIC", L"包含目录", SS_LEFT | SS_CENTERIMAGE, 0);
+        include_list_ = create(
+            WC_LISTVIEWW,
+            L"",
+            LVS_REPORT | LVS_SINGLESEL | LVS_SHOWSELALWAYS | LVS_EDITLABELS | LVS_NOCOLUMNHEADER | WS_TABSTOP,
+            kRangeIncludeList,
+            WS_EX_CLIENTEDGE);
+        include_browse_ = create(L"BUTTON", L"添加…", BS_PUSHBUTTON | WS_TABSTOP, kRangeIncludeBrowse);
+        include_remove_ = create(L"BUTTON", L"移除", BS_PUSHBUTTON | WS_TABSTOP, kRangeIncludeRemove);
+        exclude_label_ = create(L"STATIC", L"排除目录", SS_LEFT | SS_CENTERIMAGE, 0);
+        exclude_list_ = create(
+            WC_LISTVIEWW,
+            L"",
+            LVS_REPORT | LVS_SINGLESEL | LVS_SHOWSELALWAYS | LVS_EDITLABELS | LVS_NOCOLUMNHEADER | WS_TABSTOP,
+            kRangeExcludeList,
+            WS_EX_CLIENTEDGE);
+        exclude_browse_ = create(L"BUTTON", L"添加…", BS_PUSHBUTTON | WS_TABSTOP, kRangeExcludeBrowse);
+        exclude_remove_ = create(L"BUTTON", L"移除", BS_PUSHBUTTON | WS_TABSTOP, kRangeExcludeRemove);
+        accept_button_ = create(L"BUTTON", L"确定", BS_DEFPUSHBUTTON | WS_TABSTOP, IDOK);
+        cancel_button_ = create(L"BUTTON", L"取消", BS_PUSHBUTTON | WS_TABSTOP, IDCANCEL);
+        if (include_label_ == nullptr || include_list_ == nullptr || include_browse_ == nullptr ||
+            include_remove_ == nullptr || exclude_label_ == nullptr || exclude_list_ == nullptr ||
+            exclude_browse_ == nullptr || exclude_remove_ == nullptr ||
+            accept_button_ == nullptr || cancel_button_ == nullptr) {
+            return false;
+        }
+        ConfigurePathList(include_list_);
+        ConfigurePathList(exclude_list_);
+        SetPathListItems(include_list_, include_paths_);
+        SetPathListItems(exclude_list_, exclude_paths_);
+        LayoutControls();
+        return true;
+    }
+
+    void HandleCommand(const int command) {
+        switch (command) {
+        case kRangeIncludeBrowse:
+            AppendSelectedFolder(include_list_, L"选择要包含的文件夹");
+            return;
+        case kRangeExcludeBrowse:
+            AppendSelectedFolder(exclude_list_, L"选择要排除的文件夹");
+            return;
+        case kRangeIncludeRemove:
+            RemoveSelectedPath(include_list_);
+            return;
+        case kRangeExcludeRemove:
+            RemoveSelectedPath(exclude_list_);
+            return;
+        case IDOK:
+            pending_result_ = std::make_unique<RangeEditorResult>();
+            pending_result_->include_paths = PathListItems(include_list_);
+            pending_result_->exclude_paths = PathListItems(exclude_list_);
+            DestroyWindow(window_);
+            return;
+        case IDCANCEL:
+            DestroyWindow(window_);
+            return;
+        default:
+            return;
+        }
+    }
+
+    void UpdateUiFont(const UINT dpi) {
+        NONCLIENTMETRICSW metrics{};
+        metrics.cbSize = sizeof(metrics);
+        if (SystemParametersInfoForDpi(
+                SPI_GETNONCLIENTMETRICS,
+                sizeof(metrics),
+                &metrics,
+                0,
+                dpi) == FALSE) {
+            return;
+        }
+        HFONT replacement = CreateFontIndirectW(&metrics.lfMessageFont);
+        if (replacement == nullptr) {
+            return;
+        }
+        const HFONT previous = ui_font_;
+        ui_font_ = replacement;
+        for (const HWND control : {
+                 include_label_, include_list_, include_browse_, include_remove_, exclude_label_, exclude_list_,
+                 exclude_browse_, exclude_remove_, accept_button_, cancel_button_}) {
+            if (control != nullptr) {
+                SendMessageW(control, WM_SETFONT, reinterpret_cast<WPARAM>(ui_font_), TRUE);
+            }
+        }
+        if (previous != nullptr) {
+            DeleteObject(previous);
+        }
+    }
+
+    void LayoutControls() const {
+        RECT client{};
+        GetClientRect(window_, &client);
+        const UINT dpi = GetDpiForWindow(window_);
+        const int margin = ScaleForDpi(10, dpi);
+        const int gap = ScaleForDpi(6, dpi);
+        const int row_height = (std::max)(ScaleForDpi(24, dpi), GetSystemMetricsForDpi(SM_CYVSCROLL, dpi));
+        const int browse_button_width = ScaleForDpi(86, dpi);
+        const int remove_button_width = ScaleForDpi(72, dpi);
+        const int client_width = client.right - client.left;
+        const int client_height = client.bottom - client.top;
+        const int button_y = client_height - margin - row_height;
+        const int label_to_list = row_height + gap;
+        const int list_height = (std::max)(
+            ScaleForDpi(90, dpi),
+            (button_y - margin - label_to_list * 2 - gap * 2) / 2);
+        const int include_list_y = margin + label_to_list;
+        const int exclude_label_y = include_list_y + list_height + gap;
+        const int exclude_list_y = exclude_label_y + label_to_list;
+        const int exclude_list_height = (std::max)(ScaleForDpi(90, dpi), button_y - gap - exclude_list_y);
+        const int right = client_width - margin;
+        const int content_width = client_width - margin * 2;
+        const int label_width = content_width - browse_button_width - remove_button_width - gap * 2;
+
+        MoveWindow(include_label_, margin, margin, label_width, row_height, TRUE);
+        MoveWindow(include_browse_, margin + label_width + gap, margin, browse_button_width, row_height, TRUE);
+        MoveWindow(include_remove_, right - remove_button_width, margin, remove_button_width, row_height, TRUE);
+        MoveWindow(include_list_, margin, include_list_y, content_width, list_height, TRUE);
+        MoveWindow(exclude_label_, margin, exclude_label_y, label_width, row_height, TRUE);
+        MoveWindow(exclude_browse_, margin + label_width + gap, exclude_label_y, browse_button_width, row_height, TRUE);
+        MoveWindow(exclude_remove_, right - remove_button_width, exclude_label_y, remove_button_width, row_height, TRUE);
+        MoveWindow(exclude_list_, margin, exclude_list_y, content_width, exclude_list_height, TRUE);
+        UpdatePathListColumnWidth(include_list_);
+        UpdatePathListColumnWidth(exclude_list_);
+        MoveWindow(cancel_button_, right - browse_button_width, button_y, browse_button_width, row_height, TRUE);
+        MoveWindow(accept_button_, right - browse_button_width * 2 - gap, button_y, browse_button_width, row_height, TRUE);
+    }
+
+    LRESULT HandleNotify(const NMHDR* notification) {
+        if (notification == nullptr) {
+            return 0;
+        }
+        const HWND list = notification->idFrom == kRangeIncludeList ? include_list_
+                         : notification->idFrom == kRangeExcludeList ? exclude_list_
+                                                                        : nullptr;
+        if (list == nullptr) {
+            return 0;
+        }
+        if (notification->code == NM_CLICK) {
+            const auto* activation = reinterpret_cast<const NMITEMACTIVATE*>(notification);
+            if (activation->iItem >= 0 && ListView_GetEditControl(list) == nullptr) {
+                ListView_EditLabel(list, activation->iItem);
+            }
+            return 0;
+        }
+        if (notification->code == LVN_ENDLABELEDITW) {
+            const auto* edit = reinterpret_cast<const NMLVDISPINFOW*>(notification);
+            return edit->item.pszText != nullptr && !Trim(edit->item.pszText).empty() ? TRUE : FALSE;
+        }
+        return 0;
+    }
+
+    static void ConfigurePathList(const HWND list) {
+        ListView_SetExtendedListViewStyle(list, LVS_EX_FULLROWSELECT | LVS_EX_DOUBLEBUFFER | LVS_EX_LABELTIP);
+        SetWindowTheme(list, L"Explorer", nullptr);
+        LVCOLUMNW column{};
+        column.mask = LVCF_WIDTH;
+        column.cx = 1;
+        ListView_InsertColumn(list, 0, &column);
+    }
+
+    static void SetPathListItems(const HWND list, const std::vector<std::filesystem::path>& paths) {
+        ListView_DeleteAllItems(list);
+        for (const std::filesystem::path& path : paths) {
+            LVITEMW item{};
+            item.mask = LVIF_TEXT;
+            item.iItem = ListView_GetItemCount(list);
+            item.pszText = const_cast<wchar_t*>(path.c_str());
+            ListView_InsertItem(list, &item);
+        }
+    }
+
+    [[nodiscard]] static std::wstring PathListItemText(const HWND list, const int index) {
+        std::array<wchar_t, 32768U> text{};
+        ListView_GetItemText(list, index, 0, text.data(), static_cast<int>(text.size()));
+        return Trim(text.data());
+    }
+
+    [[nodiscard]] static std::vector<std::filesystem::path> PathListItems(const HWND list) {
+        std::vector<std::filesystem::path> paths;
+        const int count = ListView_GetItemCount(list);
+        for (int index = 0; index < count; ++index) {
+            const std::wstring path = PathListItemText(list, index);
+            if (!path.empty()) {
+                paths.emplace_back(path);
+            }
+        }
+        return paths;
+    }
+
+    static void UpdatePathListColumnWidth(const HWND list) {
+        RECT client{};
+        GetClientRect(list, &client);
+        ListView_SetColumnWidth(list, 0, (std::max)(1, static_cast<int>(client.right - client.left)));
+    }
+
+    static void RemoveSelectedPath(const HWND list) {
+        const int selected = ListView_GetNextItem(list, -1, LVNI_SELECTED);
+        if (selected >= 0) {
+            ListView_DeleteItem(list, selected);
+        }
+    }
+
+    void AppendSelectedFolder(const HWND target_list, const wchar_t* title) const {
+        BROWSEINFOW options{};
+        options.hwndOwner = window_;
+        options.lpszTitle = title;
+        options.ulFlags = BIF_RETURNONLYFSDIRS;
+        LPITEMIDLIST item_id_list = SHBrowseForFolderW(&options);
+        if (item_id_list == nullptr) {
+            return;
+        }
+        wchar_t path[MAX_PATH]{};
+        if (SHGetPathFromIDListW(item_id_list, path) != FALSE) {
+            LVITEMW item{};
+            item.mask = LVIF_TEXT;
+            item.iItem = ListView_GetItemCount(target_list);
+            item.pszText = path;
+            const int inserted = ListView_InsertItem(target_list, &item);
+            if (inserted >= 0) {
+                ListView_SetItemState(target_list, inserted, LVIS_SELECTED | LVIS_FOCUSED, LVIS_SELECTED | LVIS_FOCUSED);
+                ListView_EnsureVisible(target_list, inserted, FALSE);
+            }
+        }
+        CoTaskMemFree(item_id_list);
+    }
+
+    void CompleteAndDestroy() {
+        if (g_active_range_editor == window_) {
+            g_active_range_editor = nullptr;
+        }
+        if (ui_font_ != nullptr) {
+            DeleteObject(ui_font_);
+            ui_font_ = nullptr;
+        }
+        if (owner_ != nullptr && IsWindow(owner_) != FALSE) {
+            EnableWindow(owner_, TRUE);
+            SetForegroundWindow(owner_);
+            RangeEditorResult* result = pending_result_.release();
+            if (PostMessageW(owner_, kRangeEditorResultMessage, 0, reinterpret_cast<LPARAM>(result)) == FALSE) {
+                delete result;
+            }
+        }
+        window_ = nullptr;
+        delete this;
+    }
+
+    HWND owner_{};
+    HWND window_{};
+    HWND include_label_{};
+    HWND include_list_{};
+    HWND include_browse_{};
+    HWND include_remove_{};
+    HWND exclude_label_{};
+    HWND exclude_list_{};
+    HWND exclude_browse_{};
+    HWND exclude_remove_{};
+    HWND accept_button_{};
+    HWND cancel_button_{};
+    HFONT ui_font_{};
+    std::vector<std::filesystem::path> include_paths_{};
+    std::vector<std::filesystem::path> exclude_paths_{};
+    std::unique_ptr<RangeEditorResult> pending_result_{};
+};
 
 class MainWindow final {
 public:
@@ -258,6 +704,8 @@ private:
         case WM_CTLCOLORSTATIC:
             SetBkMode(reinterpret_cast<HDC>(w_param), TRANSPARENT);
             return reinterpret_cast<LRESULT>(GetSysColorBrush(COLOR_WINDOW));
+        case WM_CTLCOLORBTN:
+            return reinterpret_cast<LRESULT>(GetSysColorBrush(COLOR_WINDOW));
         case WM_KEYDOWN:
             if (w_param == VK_F5) {
                 StartScan();
@@ -272,14 +720,31 @@ private:
                 return 0;
             }
             break;
-        case kScanEventMessage: {
-            std::unique_ptr<ScanEventMessage> payload(reinterpret_cast<ScanEventMessage*>(l_param));
-            if (payload) {
-                HandleScanEvent(payload->event);
+        case kScanEventMessage:
+            DrainPendingScanEvents();
+            return 0;
+        case WM_TIMER:
+            if (w_param == kScanEventDrainTimer) {
+                KillTimer(hwnd_, kScanEventDrainTimer);
+                DrainPendingScanEvents();
+                return 0;
+            }
+            break;
+        case kRangeEditorResultMessage: {
+            std::unique_ptr<RangeEditorResult> result(reinterpret_cast<RangeEditorResult*>(l_param));
+            range_editor_window_ = nullptr;
+            if (result) {
+                custom_include_paths_ = std::move(result->include_paths);
+                custom_exclude_paths_ = std::move(result->exclude_paths);
+                SendMessageW(scope_combo_, CB_SETCURSEL, 2, 0);
+                UpdateScopeControls();
             }
             return 0;
         }
         case WM_DESTROY:
+            if (range_editor_window_ != nullptr && IsWindow(range_editor_window_) != FALSE) {
+                DestroyWindow(range_editor_window_);
+            }
             StopSessionAndDiscardPendingEvents();
             if (ui_font_ != nullptr) {
                 DeleteObject(ui_font_);
@@ -317,8 +782,9 @@ private:
 
         scope_label_ = create(L"STATIC", L"扫描范围", SS_LEFT | SS_CENTERIMAGE | SS_NOPREFIX, 0);
         scope_combo_ = create(L"COMBOBOX", L"", CBS_DROPDOWNLIST | WS_VSCROLL | WS_TABSTOP, kControlScope);
-        SendMessageW(scope_combo_, CB_ADDSTRING, 0, reinterpret_cast<LPARAM>(L"全部已索引文件"));
-        SendMessageW(scope_combo_, CB_ADDSTRING, 0, reinterpret_cast<LPARAM>(L"指定文件夹"));
+        SendMessageW(scope_combo_, CB_ADDSTRING, 0, reinterpret_cast<LPARAM>(L"全部已索引的文件"));
+        SendMessageW(scope_combo_, CB_ADDSTRING, 0, reinterpret_cast<LPARAM>(L"指定单个文件夹"));
+        SendMessageW(scope_combo_, CB_ADDSTRING, 0, reinterpret_cast<LPARAM>(L"自定义包含/排除范围"));
         SendMessageW(scope_combo_, CB_SETCURSEL, 0, 0);
         scope_path_ = CreateWindowExW(
             0,
@@ -337,6 +803,7 @@ private:
             SendMessageW(scope_path_, WM_SETFONT, reinterpret_cast<WPARAM>(ui_font_), TRUE);
         }
         browse_button_ = create(L"BUTTON", L"浏览…", BS_PUSHBUTTON | WS_TABSTOP, kControlBrowse);
+        edit_range_button_ = create(L"BUTTON", L"编辑范围…", BS_PUSHBUTTON | WS_TABSTOP, kControlEditRange);
 
         minimum_size_label_ = create(L"STATIC", L"最小大小", SS_LEFT | SS_CENTERIMAGE | SS_NOPREFIX, 0);
         minimum_size_combo_ = create(L"COMBOBOX", L"", CBS_DROPDOWN | WS_VSCROLL | WS_TABSTOP, kControlMinimumSize);
@@ -504,6 +971,7 @@ private:
                  scope_combo_,
                  scope_path_,
                  browse_button_,
+                 edit_range_button_,
                  minimum_size_label_,
                  minimum_size_combo_,
                  scan_order_label_,
@@ -600,10 +1068,13 @@ private:
         const int verification_label_width = label_width(L"验证方式");
         const int scope_width = (std::max)(
             ScaleForDpi(168, dpi),
-            MeasureTextWidth(L"全部已索引文件") + combo_insets);
+            MeasureTextWidth(L"全部已索引的文件") + combo_insets);
         const int browse_width = (std::max)(
             ScaleForDpi(72, dpi),
             MeasureTextWidth(L"浏览…") + ScaleForDpi(20, dpi));
+        const int edit_range_width = (std::max)(
+            ScaleForDpi(88, dpi),
+            MeasureTextWidth(L"编辑范围…") + ScaleForDpi(20, dpi));
         const int minimum_combo_width = (std::max)(
             ScaleForDpi(118, dpi),
             MeasureTextWidth(L"100 MiB") + combo_insets);
@@ -634,6 +1105,7 @@ private:
         const int metrics_height = row_height * 3 + metric_gap * 2;
         SendMessageW(status_, SB_SETMINHEIGHT, row_height, 0);
         SendMessageW(status_, WM_SIZE, 0, 0);
+        UpdateStatusBar();
         RECT status_rect{};
         GetWindowRect(status_, &status_rect);
         const int status_height = status_rect.bottom - status_rect.top;
@@ -650,8 +1122,20 @@ private:
         MoveWindow(scope_label_, margin, first_row_y, scope_label_width, row_height, TRUE);
         MoveWindow(scope_combo_, margin + scope_label_width, first_row_y, scope_width, row_height, TRUE);
         const int path_x = margin + scope_label_width + scope_width + gap;
-        MoveWindow(scope_path_, path_x, first_row_y, right - path_x - browse_width - gap, row_height, TRUE);
-        MoveWindow(browse_button_, right - browse_width, first_row_y, browse_width, row_height, TRUE);
+        const LRESULT scope_selection = SendMessageW(scope_combo_, CB_GETCURSEL, 0, 0);
+        const bool specific_folder = scope_selection == 1;
+        const bool custom_range = scope_selection == 2;
+        const int action_width = specific_folder ? browse_width : custom_range ? edit_range_width : 0;
+        const int path_width = (std::max)(0, right - path_x - action_width - (action_width > 0 ? gap : 0));
+        MoveWindow(scope_path_, path_x, first_row_y, path_width, row_height, TRUE);
+        MoveWindow(
+            browse_button_,
+            right - browse_width,
+            first_row_y,
+            browse_width,
+            row_height,
+            TRUE);
+        MoveWindow(edit_range_button_, right - edit_range_width, first_row_y, edit_range_width, row_height, TRUE);
 
         MoveWindow(minimum_size_label_, margin, second_row_y, minimum_size_label_width, row_height, TRUE);
         MoveWindow(minimum_size_combo_, minimum_combo_x, second_row_y, minimum_combo_width, row_height, TRUE);
@@ -692,8 +1176,16 @@ private:
                 UpdateScopeControls();
             }
             return;
+        case kControlScopePath:
+            if (SendMessageW(scope_combo_, CB_GETCURSEL, 0, 0) == 2) {
+                UpdateCustomRangeSummary();
+            }
+            return;
         case kControlBrowse:
             BrowseForScope();
+            return;
+        case kControlEditRange:
+            EditCustomRange();
             return;
         default:
             return;
@@ -749,13 +1241,66 @@ private:
         wcsncpy_s(display->item.pszText, display->item.cchTextMax, text.c_str(), _TRUNCATE);
     }
 
-    void UpdateScopeControls() {
-        const bool specific_folder = SendMessageW(scope_combo_, CB_GETCURSEL, 0, 0) == 1;
-        EnableWindow(scope_path_, specific_folder ? TRUE : FALSE);
-        EnableWindow(browse_button_, specific_folder ? TRUE : FALSE);
+    void UpdateScopeControls(const bool scan_active = false) {
+        const LRESULT selection = SendMessageW(scope_combo_, CB_GETCURSEL, 0, 0);
+        const bool specific_folder = selection == 1;
+        const bool custom_range = selection == 2;
+        if (previous_scope_selection_ == 1 && !specific_folder) {
+            single_scope_path_ = Trim(WindowText(scope_path_));
+        }
+        if (specific_folder && previous_scope_selection_ != 1) {
+            SetWindowTextW(scope_path_, single_scope_path_.c_str());
+        }
+        previous_scope_selection_ = selection;
+
+        ShowWindow(scope_path_, selection == 0 ? SW_HIDE : SW_SHOWNA);
+        ShowWindow(browse_button_, specific_folder ? SW_SHOWNA : SW_HIDE);
+        ShowWindow(edit_range_button_, custom_range ? SW_SHOWNA : SW_HIDE);
+        SetScopePathReadOnly(!specific_folder);
+        EnableWindow(
+            scope_path_,
+            (custom_range || (!scan_active && specific_folder)) ? TRUE : FALSE);
+        EnableWindow(browse_button_, !scan_active && specific_folder ? TRUE : FALSE);
+        EnableWindow(edit_range_button_, !scan_active && custom_range ? TRUE : FALSE);
+        if (custom_range) {
+            UpdateCustomRangeSummary();
+        }
+        LayoutControls();
     }
 
-    void RememberScopePath(const std::wstring& path) const {
+    void SetScopePathReadOnly(const bool read_only) const {
+        const HWND edit = FindWindowExW(scope_path_, nullptr, L"Edit", nullptr);
+        if (edit != nullptr) {
+            SendMessageW(edit, EM_SETREADONLY, read_only ? TRUE : FALSE, 0);
+        }
+    }
+
+    void UpdateCustomRangeSummary() const {
+        const std::wstring summary =
+            L"包含 " + std::to_wstring(custom_include_paths_.size()) + L" 个目录；排除 " +
+            std::to_wstring(custom_exclude_paths_.size()) + L" 个目录";
+        SetWindowTextW(scope_path_, summary.c_str());
+    }
+
+    void EditCustomRange() {
+        if (session_ && !IsTerminalState(session_->state())) {
+            return;
+        }
+        if (range_editor_window_ != nullptr && IsWindow(range_editor_window_) != FALSE) {
+            SetForegroundWindow(range_editor_window_);
+            return;
+        }
+        range_editor_window_ = nullptr;
+        auto* editor = new RangeEditorDialog(hwnd_, custom_include_paths_, custom_exclude_paths_);
+        if (!editor->Create()) {
+            delete editor;
+            MessageBoxW(hwnd_, L"无法创建范围编辑窗口。", kWindowTitle, MB_OK | MB_ICONERROR);
+            return;
+        }
+        range_editor_window_ = editor->window();
+    }
+
+    void RememberScopePath(const std::wstring& path) {
         if (path.empty()) {
             return;
         }
@@ -776,6 +1321,7 @@ private:
         } else {
             SetWindowTextW(scope_path_, path.c_str());
         }
+        single_scope_path_ = WindowText(scope_path_);
     }
 
     void BrowseForScope() {
@@ -829,7 +1375,8 @@ private:
         }
         options.require_matching_file_names =
             SendMessageW(match_file_name_, BM_GETCHECK, 0, 0) == BST_CHECKED;
-        if (SendMessageW(scope_combo_, CB_GETCURSEL, 0, 0) == 1) {
+        const LRESULT scope_selection = SendMessageW(scope_combo_, CB_GETCURSEL, 0, 0);
+        if (scope_selection == 1) {
             const std::wstring scope_path = Trim(WindowText(scope_path_));
             if (scope_path.empty()) {
                 MessageBoxW(hwnd_, L"请选择要包含的文件夹。", kWindowTitle, MB_OK | MB_ICONWARNING);
@@ -837,27 +1384,31 @@ private:
             }
             RememberScopePath(scope_path);
             options.query.include_paths.emplace_back(scope_path);
+        } else if (scope_selection == 2) {
+            if (custom_include_paths_.empty() && custom_exclude_paths_.empty()) {
+                MessageBoxW(
+                    hwnd_,
+                    L"请先在“编辑范围…”中添加至少一个包含或排除目录。",
+                    kWindowTitle,
+                    MB_OK | MB_ICONWARNING);
+                return;
+            }
+            options.query.include_paths = custom_include_paths_;
+            options.query.exclude_paths = custom_exclude_paths_;
         }
 
         result_groups_.clear();
         ListView_SetItemCountEx(results_, 0, LVSICF_NOINVALIDATEALL | LVSICF_NOSCROLL);
-        session_.reset();
-        const HWND event_window = hwnd_;
+        StopSessionAndDiscardPendingEvents();
+        PreparePendingScanEvents();
         session_ = std::make_unique<ScanSession>(
             std::move(options),
-            [event_window](const ScanEvent& event) {
-                auto* payload = new ScanEventMessage{event};
-                if (PostMessageW(
-                        event_window,
-                        kScanEventMessage,
-                        0,
-                        reinterpret_cast<LPARAM>(payload)) == FALSE) {
-                    delete payload;
-                }
+            [this](const ScanEvent& event) {
+                QueueScanEvent(event);
             });
         if (!session_->Start()) {
             SetStatus(L"无法启动扫描会话。");
-            session_.reset();
+            StopSessionAndDiscardPendingEvents();
             return;
         }
         SetControlsForState(ScanState::Discovering);
@@ -880,10 +1431,92 @@ private:
 
     void StopScan() {
         if (session_ && !IsTerminalState(session_->state())) {
+            DiscardPendingScanEventsForStop();
             session_->RequestStop();
             SetControlsForState(ScanState::Cancelling);
             SetStatus(L"正在停止扫描…");
         }
+    }
+
+    void QueueScanEvent(const ScanEvent& event) {
+        bool post_drain_message{};
+        {
+            std::unique_lock lock(pending_scan_events_mutex_);
+            if (!accept_scan_events_) {
+                return;
+            }
+            const bool terminal = event.kind == ScanEventKind::Completed || event.kind == ScanEventKind::Failed;
+            if (discard_scan_events_for_stop_ && !terminal) {
+                return;
+            }
+            if (!discard_scan_events_for_stop_) {
+                pending_scan_event_space_.wait(lock, [this] {
+                    return pending_scan_events_.size() < kMaximumPendingScanEvents || !accept_scan_events_ ||
+                           discard_scan_events_for_stop_;
+                });
+                if (!accept_scan_events_ || discard_scan_events_for_stop_) {
+                    return;
+                }
+            }
+            pending_scan_events_.push_back(event);
+            if (!scan_event_drain_scheduled_) {
+                scan_event_drain_scheduled_ = true;
+                post_drain_message = true;
+            }
+        }
+        if (post_drain_message && PostMessageW(hwnd_, kScanEventMessage, 0, 0) == FALSE) {
+            std::scoped_lock lock(pending_scan_events_mutex_);
+            accept_scan_events_ = false;
+            scan_event_drain_scheduled_ = false;
+            pending_scan_events_.clear();
+            pending_scan_event_space_.notify_all();
+        }
+    }
+
+    void DrainPendingScanEvents() {
+        std::deque<ScanEvent> events;
+        {
+            std::scoped_lock lock(pending_scan_events_mutex_);
+            const std::size_t count = (std::min)(kScanEventDrainBatchSize, pending_scan_events_.size());
+            for (std::size_t index = 0U; index < count; ++index) {
+                events.push_back(std::move(pending_scan_events_.front()));
+                pending_scan_events_.pop_front();
+            }
+            if (pending_scan_events_.empty()) {
+                scan_event_drain_scheduled_ = false;
+            }
+            pending_scan_event_space_.notify_all();
+        }
+
+        for (const ScanEvent& event : events) {
+            HandleScanEvent(event);
+        }
+
+        bool drain_again{};
+        {
+            std::scoped_lock lock(pending_scan_events_mutex_);
+            drain_again = !pending_scan_events_.empty();
+        }
+        if (drain_again) {
+            SetTimer(hwnd_, kScanEventDrainTimer, 10U, nullptr);
+        }
+    }
+
+    void PreparePendingScanEvents() {
+        KillTimer(hwnd_, kScanEventDrainTimer);
+        std::scoped_lock lock(pending_scan_events_mutex_);
+        pending_scan_events_.clear();
+        accept_scan_events_ = true;
+        discard_scan_events_for_stop_ = false;
+        scan_event_drain_scheduled_ = false;
+        pending_scan_event_space_.notify_all();
+    }
+
+    void DiscardPendingScanEventsForStop() {
+        std::scoped_lock lock(pending_scan_events_mutex_);
+        discard_scan_events_for_stop_ = true;
+        pending_scan_events_.clear();
+        pending_scan_event_space_.notify_all();
     }
 
     void HandleScanEvent(const ScanEvent& event) {
@@ -923,6 +1556,7 @@ private:
     }
 
     void UpdateMetrics(const ScanStatistics& statistics) {
+        displayed_statistics_ = statistics;
         SetWindowTextW(
             logical_metric_,
             (L"逻辑重复数据：" + FormatByteCount(statistics.logical_duplicate_bytes) + L"（" +
@@ -935,9 +1569,15 @@ private:
         SetWindowTextW(
             selected_metric_,
             L"当前选择预计释放（按卷）：尚未实现删除选择；回收站删除与审计将在后续里程碑接入");
+        UpdateStatusBar();
     }
 
     void SetControlsForState(const ScanState state) {
+        if (controls_state_initialized_ && displayed_control_state_ == state) {
+            return;
+        }
+        displayed_control_state_ = state;
+        controls_state_initialized_ = true;
         const bool active = state == ScanState::Discovering || state == ScanState::Scanning ||
                             state == ScanState::Paused || state == ScanState::Cancelling;
         const bool can_pause = state == ScanState::Discovering || state == ScanState::Scanning ||
@@ -948,9 +1588,7 @@ private:
         EnableWindow(scan_order_combo_, active ? FALSE : TRUE);
         EnableWindow(verification_combo_, active ? FALSE : TRUE);
         EnableWindow(match_file_name_, active ? FALSE : TRUE);
-        const bool specific_folder = SendMessageW(scope_combo_, CB_GETCURSEL, 0, 0) == 1;
-        EnableWindow(scope_path_, !active && specific_folder ? TRUE : FALSE);
-        EnableWindow(browse_button_, !active && specific_folder ? TRUE : FALSE);
+        UpdateScopeControls(active);
         HMENU menu = GetMenu(hwnd_);
         if (menu != nullptr) {
             ModifyMenuW(
@@ -966,16 +1604,101 @@ private:
         }
     }
 
-    void SetStatus(const std::wstring& text) const {
-        SendMessageW(status_, SB_SETTEXTW, 0, reinterpret_cast<LPARAM>(text.c_str()));
+    void SetStatus(std::wstring text) {
+        status_text_ = std::move(text);
+        UpdateStatusBar();
+    }
+
+    void UpdateStatusBar() const {
+        if (status_ == nullptr) {
+            return;
+        }
+
+        const QueryStatistics& query = displayed_statistics_.query;
+        std::uint64_t skipped = SaturatingAdd(
+            query.skipped_outside_scope_count,
+            query.skipped_root_result_count);
+        skipped = SaturatingAdd(skipped, query.skipped_reparse_point_count);
+        skipped = SaturatingAdd(skipped, query.skipped_unsupported_volume_count);
+        skipped = SaturatingAdd(skipped, query.skipped_invalid_result_count);
+
+        const std::array<std::wstring, 4U> statistic_texts = {{
+            L"候选：" + std::to_wstring(query.emitted_candidate_count) + L"（跳过 " +
+                std::to_wstring(skipped) + L"）",
+            L"已检查：" + std::to_wstring(displayed_statistics_.candidate_groups_completed) + L" 组",
+            L"验证：采样 " + std::to_wstring(displayed_statistics_.sample_files_hashed) +
+                L"，完整 " + std::to_wstring(displayed_statistics_.full_hash_files_hashed) +
+                L"，比对 " + std::to_wstring(displayed_statistics_.byte_comparison_attempts),
+            L"已确认：" + std::to_wstring(displayed_statistics_.confirmed_duplicate_groups) +
+                L" 组 / " + std::to_wstring(displayed_statistics_.confirmed_duplicate_files) + L" 个",
+        }};
+
+        RECT status_client{};
+        GetClientRect(status_, &status_client);
+        const int status_width = status_client.right - status_client.left;
+        const UINT dpi = GetDpiForWindow(hwnd_);
+        // SBARS_SIZEGRIP paints over the status control's right edge. Keep
+        // every text pane to its left so the final confirmation count is not
+        // obscured at any DPI.
+        const int size_grip_width = GetSystemMetricsForDpi(SM_CXVSCROLL, dpi) + ScaleForDpi(2, dpi);
+        const int usable_status_width = (std::max)(0, status_width - size_grip_width);
+        const int part_padding = ScaleForDpi(12, dpi);
+        const int minimum_message_width = ScaleForDpi(200, dpi);
+        std::array<int, 4U> statistic_widths{};
+        int required_width = minimum_message_width;
+        for (std::size_t index = 0U; index < statistic_texts.size(); ++index) {
+            statistic_widths[index] = MeasureTextWidth(statistic_texts[index]) + part_padding;
+            required_width += statistic_widths[index];
+        }
+
+        if (usable_status_width < required_width) {
+            const int single_part = -1;
+            SendMessageW(status_, SB_SETPARTS, 1, reinterpret_cast<LPARAM>(&single_part));
+            SendMessageW(
+                status_,
+                SB_SETTEXTW,
+                0,
+                reinterpret_cast<LPARAM>(status_text_.c_str()));
+            return;
+        }
+
+        std::array<int, 5U> part_edges{};
+        int right_edge = usable_status_width - (required_width - minimum_message_width);
+        part_edges[0] = right_edge;
+        for (std::size_t index = 0U; index < statistic_widths.size(); ++index) {
+            right_edge += statistic_widths[index];
+            part_edges[index + 1U] = right_edge;
+        }
+        SendMessageW(
+            status_,
+            SB_SETPARTS,
+            static_cast<WPARAM>(part_edges.size()),
+            reinterpret_cast<LPARAM>(part_edges.data()));
+        SendMessageW(
+            status_,
+            SB_SETTEXTW,
+            0,
+            reinterpret_cast<LPARAM>(status_text_.c_str()));
+        for (std::size_t index = 0U; index < statistic_texts.size(); ++index) {
+            SendMessageW(
+                status_,
+                SB_SETTEXTW,
+                static_cast<WPARAM>(index + 1U),
+                reinterpret_cast<LPARAM>(statistic_texts[index].c_str()));
+        }
     }
 
     void StopSessionAndDiscardPendingEvents() {
-        session_.reset();
-        MSG message{};
-        while (PeekMessageW(&message, hwnd_, kScanEventMessage, kScanEventMessage, PM_REMOVE) != FALSE) {
-            delete reinterpret_cast<ScanEventMessage*>(message.lParam);
+        KillTimer(hwnd_, kScanEventDrainTimer);
+        {
+            std::scoped_lock lock(pending_scan_events_mutex_);
+            accept_scan_events_ = false;
+            discard_scan_events_for_stop_ = true;
+            scan_event_drain_scheduled_ = false;
+            pending_scan_events_.clear();
+            pending_scan_event_space_.notify_all();
         }
+        session_.reset();
     }
 
     HWND hwnd_{};
@@ -983,6 +1706,7 @@ private:
     HWND scope_combo_{};
     HWND scope_path_{};
     HWND browse_button_{};
+    HWND edit_range_button_{};
     HWND minimum_size_label_{};
     HWND minimum_size_combo_{};
     HWND scan_order_label_{};
@@ -996,6 +1720,21 @@ private:
     HWND selected_metric_{};
     HWND status_{};
     HFONT ui_font_{};
+    ScanStatistics displayed_statistics_{};
+    std::wstring status_text_{L"就绪。Everything 1.5 必须在同一用户和权限级别下运行。"};
+    HWND range_editor_window_{};
+    std::vector<std::filesystem::path> custom_include_paths_{};
+    std::vector<std::filesystem::path> custom_exclude_paths_{};
+    LRESULT previous_scope_selection_{};
+    std::wstring single_scope_path_{};
+    std::mutex pending_scan_events_mutex_{};
+    std::condition_variable pending_scan_event_space_{};
+    std::deque<ScanEvent> pending_scan_events_{};
+    bool accept_scan_events_{};
+    bool discard_scan_events_for_stop_{};
+    bool scan_event_drain_scheduled_{};
+    ScanState displayed_control_state_{ScanState::Created};
+    bool controls_state_initialized_{};
     std::unique_ptr<ScanSession> session_{};
     std::vector<std::shared_ptr<const DuplicateGroup>> result_groups_{};
 };
@@ -1016,6 +1755,10 @@ int RunApplication(const HINSTANCE instance, const int show_command) {
 
     MSG message{};
     while (GetMessageW(&message, nullptr, 0, 0) > 0) {
+        if (g_active_range_editor != nullptr && IsWindow(g_active_range_editor) != FALSE &&
+            IsDialogMessageW(g_active_range_editor, &message) != FALSE) {
+            continue;
+        }
         TranslateMessage(&message);
         DispatchMessageW(&message);
     }

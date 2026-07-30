@@ -45,11 +45,15 @@ vectors, full-hash progress, full-hash identity checks, stale candidates,
 cancellation, unavailable files, and direct byte comparison (equal, unequal,
 cancelled, and stale-identity cases).
 
-The first Milestone 5 slice is covered by compilation and by the existing core
-fixtures it reuses. Its `ScanSession` lifecycle is intentionally not driven by
-a live Everything instance in automated tests: a later fixture-backed adapter
-will cover progressive UI event delivery, pause/resume, and cancellation without
-depending on a personal Everything index.
+`ScanSession` automated tests inject a candidate enumerator rather than connect
+to a live Everything instance. They cover progressive event delivery, normal
+completion and temporary-spool cleanup, source failure, pause/resume, and
+cancellation. Disposable-file fixtures also cover same-file-name partitioning
+and all four verification modes: small files reuse complete first-stage BLAKE3
+coverage (or compare directly in strict mode), while files just above the
+current storage-class threshold prove the sample-to-full-BLAKE3 and
+sample-to-byte-comparison pipelines. No automated fixture enumerates a
+personal Everything index.
 
 ## Requires an explicit request
 

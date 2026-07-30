@@ -32,9 +32,9 @@ enum class ScanState {
     Failed,
 };
 
-// A stronger mode always includes every lower stage. The UI exposes these as
-// one mutually exclusive choice so a byte comparison can never run without a
-// complete BLAKE3 result and its file-identity snapshot.
+// The UI exposes one mutually exclusive verification choice. Sample and full
+// modes reuse a small file's complete first-stage BLAKE3 result; strict mode
+// compares small files directly and samples large files before comparison.
 enum class VerificationMode {
     MetadataOnly,
     SampleHashOnly,
@@ -47,6 +47,9 @@ struct ScanOptions final {
     std::size_t max_in_memory_group_entries{4096U};
     VerificationMode verification_mode{VerificationMode::FullBlake3};
     bool require_matching_file_names{};
+    // Empty in production. Fixture tests can direct session-only metadata
+    // spools into a disposable directory and verify their cleanup.
+    std::filesystem::path temporary_storage_base_directory{};
 };
 
 struct ScanStatistics final {
@@ -113,9 +116,22 @@ struct ScanEvent final {
 
 using ScanEventSink = std::function<void(const ScanEvent&)>;
 
+// The default session source connects to the official Everything SDK3 client.
+// Tests may inject a candidate enumerator to exercise session lifecycle
+// behavior without contacting a live Everything index.
+using ScanCandidateEnumerator = std::function<bool(
+    const QueryOptions& options,
+    const CandidateCallback& on_candidate,
+    std::stop_token stop_token,
+    QueryStatistics& statistics,
+    EverythingError& error)>;
+
 class ScanSession final {
 public:
-    ScanSession(ScanOptions options, ScanEventSink event_sink);
+    ScanSession(
+        ScanOptions options,
+        ScanEventSink event_sink,
+        ScanCandidateEnumerator candidate_enumerator = {});
     ~ScanSession();
 
     ScanSession(const ScanSession&) = delete;
@@ -147,6 +163,7 @@ private:
 
     ScanOptions options_{};
     ScanEventSink event_sink_{};
+    ScanCandidateEnumerator candidate_enumerator_{};
     mutable std::mutex mutex_{};
     std::condition_variable_any pause_condition_{};
     std::jthread worker_{};

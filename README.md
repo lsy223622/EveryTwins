@@ -47,7 +47,10 @@ prototype that:
   Everything, reads files, or deletes files from its window procedure. Its
   embedded manifest requests the system Common Controls v6 activation context,
   so standard controls follow the current Windows visual style; the result list
-  uses the native Explorer theme subclass.
+  uses the native Explorer theme subclass. The native status bar continuously
+  reports candidate/skip counts, checked groups, verification-stage counts, and
+  confirmed groups without consuming an additional UI row; it falls back to a
+  single status pane when the window is too narrow.
 
 It does **not** delete files, enumerate the filesystem, calculate hard-link-aware
 physical reclaimable space, or provide a hash cache. The CLI does not expose
@@ -76,6 +79,23 @@ The **验证方式** selector keeps the verification stages explicit:
 
 **仅匹配同名文件** is an optional case-insensitive filename partition applied
 before content verification; it never treats matching names as equal content.
+
+### GUI scan ranges
+
+The **扫描范围** selector offers all indexed files, one included folder, or a
+custom range. The all-indexed choice hides the unused path and action controls;
+the single-folder choice shows the path field and **浏览…**; the custom choice
+shows its include/exclude summary and **编辑范围…**. The editor is a native
+directory list: each path is one row, a click edits that row in place,
+**添加…** opens the folder picker, and **移除** deletes the selected row. These
+lists stay in memory only. On scan start they become the existing `QueryOptions`
+include/exclude predicates, which are still rechecked for every candidate after
+Everything returns it.
+
+The custom-range summary remains an enabled, read-only native combo field so
+its text stays readable in the active Windows theme. GUI scan events are held
+in a bounded queue and drained in small batches: confirmed groups therefore
+appear during scanning without allowing a fast worker to starve window input.
 
 ## Prerequisites
 

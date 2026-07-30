@@ -82,9 +82,13 @@ std::wstring BucketKey(
 
 } // namespace
 
-ScanSession::ScanSession(ScanOptions options, ScanEventSink event_sink)
+ScanSession::ScanSession(
+    ScanOptions options,
+    ScanEventSink event_sink,
+    ScanCandidateEnumerator candidate_enumerator)
     : options_(std::move(options)),
-      event_sink_(std::move(event_sink)) {
+      event_sink_(std::move(event_sink)),
+      candidate_enumerator_(std::move(candidate_enumerator)) {
 }
 
 ScanSession::~ScanSession() {
@@ -170,18 +174,22 @@ ScanStatistics ScanSession::statistics() const {
 
 void ScanSession::Run(const std::stop_token stop_token) {
     GroupingError grouping_error{};
-    const auto temporary_storage = SessionTemporaryStorage::Create({}, grouping_error);
+    const auto temporary_storage = SessionTemporaryStorage::Create(
+        options_.temporary_storage_base_directory,
+        grouping_error);
     if (!temporary_storage) {
         Fail(grouping_error.message);
         return;
     }
 
     EverythingClient client;
-    EverythingCapabilities capabilities{};
     EverythingError everything_error{};
-    if (!client.Connect(capabilities, everything_error)) {
-        Fail(everything_error.message);
-        return;
+    if (!candidate_enumerator_) {
+        EverythingCapabilities capabilities{};
+        if (!client.Connect(capabilities, everything_error)) {
+            Fail(everything_error.message);
+            return;
+        }
     }
 
     if (!WaitForWorkerPermission(stop_token)) {
@@ -214,27 +222,35 @@ void ScanSession::Run(const std::stop_token stop_token) {
         return true;
     };
 
-    const bool enumerated = client.EnumerateSizeDuplicateCandidates(
-        options_.query,
-        [&](const FileMetadata& candidate) {
-            if (!WaitForWorkerPermission(stop_token)) {
-                group_callback_stopped = true;
-                return false;
-            }
-            const GroupingOutcome outcome =
-                group_builder.Push(candidate, on_group, grouping_statistics, grouping_error);
-            if (outcome == GroupingOutcome::Failed) {
-                group_callback_failed = true;
-                return false;
-            }
-            if (outcome == GroupingOutcome::Stop) {
-                group_callback_stopped = true;
-                return false;
-            }
-            return true;
-        },
-        query_statistics,
-        everything_error);
+    const auto on_candidate = [&](const FileMetadata& candidate) {
+        if (!WaitForWorkerPermission(stop_token)) {
+            group_callback_stopped = true;
+            return false;
+        }
+        const GroupingOutcome outcome =
+            group_builder.Push(candidate, on_group, grouping_statistics, grouping_error);
+        if (outcome == GroupingOutcome::Failed) {
+            group_callback_failed = true;
+            return false;
+        }
+        if (outcome == GroupingOutcome::Stop) {
+            group_callback_stopped = true;
+            return false;
+        }
+        return true;
+    };
+    const bool enumerated = candidate_enumerator_
+        ? candidate_enumerator_(
+              options_.query,
+              on_candidate,
+              stop_token,
+              query_statistics,
+              everything_error)
+        : client.EnumerateSizeDuplicateCandidates(
+              options_.query,
+              on_candidate,
+              query_statistics,
+              everything_error);
 
     UpdateStatistics([&](ScanStatistics& statistics) {
         statistics.query = query_statistics;
