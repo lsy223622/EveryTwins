@@ -21,6 +21,12 @@ read disposable files under the system temporary directory.
   only sample matches are full-hashed. `--sample-only` stops after that first
   stage. It does not perform strict byte comparison, delete files, or traverse
   directories itself.
+* `everytwins_gui.exe` builds as part of both CMake presets. Its visual shell
+  may be opened without starting a scan; pressing **开始扫描** performs the same
+  candidate content reads as the selected verification mode and therefore must
+  follow the explicit-authorization boundary above. Its **全字节比对** mode reads
+  small files directly and samples large files before comparing matching
+  candidates. GUI build checks do not query Everything or inspect user files.
 
 ## Fixture tests
 
@@ -36,7 +42,14 @@ spooling and cleanup, scope boundaries, deterministic SDK3 connection failure,
 five-point sample windows, sample/full coverage, storage thresholds, identity
 checks, stale candidates, cancellation, and missing files, plus official BLAKE3
 vectors, full-hash progress, full-hash identity checks, stale candidates,
-cancellation, and unavailable files.
+cancellation, unavailable files, and direct byte comparison (equal, unequal,
+cancelled, and stale-identity cases).
+
+The first Milestone 5 slice is covered by compilation and by the existing core
+fixtures it reuses. Its `ScanSession` lifecycle is intentionally not driven by
+a live Everything instance in automated tests: a later fixture-backed adapter
+will cover progressive UI event delivery, pause/resume, and cancellation without
+depending on a personal Everything index.
 
 ## Requires an explicit request
 

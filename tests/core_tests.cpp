@@ -1,4 +1,5 @@
 #include "everytwins/candidate_scope.h"
+#include "everytwins/byte_comparator.h"
 #include "everytwins/everything_client.h"
 #include "everytwins/full_hasher.h"
 #include "everytwins/sample_hasher.h"
@@ -571,6 +572,102 @@ void TestFullHashCancellationAndStaleCandidate() {
     Require(missing.status == everytwins::FullHashStatus::Unavailable, "missing full-hash file was not classified as unavailable");
 }
 
+void TestByteComparisonAndIdentity() {
+    TemporaryFixture fixture;
+    constexpr std::size_t file_size = 128U * 1024U + 37U;
+    const auto first_path = fixture.root() / L"byte-compare-first.bin";
+    const auto equal_path = fixture.root() / L"byte-compare-equal.bin";
+    const auto different_path = fixture.root() / L"byte-compare-different.bin";
+    const std::vector<std::uint8_t> bytes = MakeFixtureBytes(file_size);
+    std::vector<std::uint8_t> different_bytes = bytes;
+    different_bytes[file_size / 2U] ^= 0x7fU;
+    WriteFixtureBytes(first_path, bytes);
+    WriteFixtureBytes(equal_path, bytes);
+    WriteFixtureBytes(different_path, different_bytes);
+
+    everytwins::FullHashOptions hash_options{};
+    hash_options.read_buffer_bytes = 16U * 1024U;
+    const everytwins::FullFileHasher hasher(hash_options);
+    const everytwins::FullHashResult first_hash = hasher.Hash(first_path, file_size);
+    const everytwins::FullHashResult equal_hash = hasher.Hash(equal_path, file_size);
+    const everytwins::FullHashResult different_hash = hasher.Hash(different_path, file_size);
+    Require(
+        first_hash.Succeeded() && equal_hash.Succeeded() && different_hash.Succeeded(),
+        "byte-comparison fixture full hashes failed");
+
+    everytwins::FileMetadata first{};
+    first.path = first_path;
+    first.size = file_size;
+    first.modified_time = first_hash.final_identity.modified_time;
+    everytwins::FileMetadata equal{};
+    equal.path = equal_path;
+    equal.size = file_size;
+    equal.modified_time = equal_hash.final_identity.modified_time;
+    everytwins::FileMetadata different{};
+    different.path = different_path;
+    different.size = file_size;
+    different.modified_time = different_hash.final_identity.modified_time;
+
+    everytwins::ByteComparisonOptions comparison_options{};
+    comparison_options.read_buffer_bytes = 16U * 1024U;
+    const everytwins::ByteComparator comparator(comparison_options);
+    std::uint64_t progress_calls{};
+    const everytwins::ByteComparisonResult matched = comparator.Compare(
+        first,
+        first_hash.final_identity,
+        equal,
+        equal_hash.final_identity,
+        {},
+        [&progress_calls](const std::uint64_t bytes_compared, const std::uint64_t total_bytes) {
+            ++progress_calls;
+            return bytes_compared <= total_bytes;
+        });
+    Require(matched.Succeeded() && matched.contents_equal, "identical files did not byte-compare equal");
+    Require(matched.bytes_compared == file_size, "matching comparison did not read the complete file");
+    Require(progress_calls > 1U, "byte-comparison progress was not incremental");
+    Require(
+        matched.first_initial_identity.IsSameFileVersion(matched.first_final_identity) &&
+            matched.second_initial_identity.IsSameFileVersion(matched.second_final_identity),
+        "byte-comparison identities did not remain stable");
+
+    const everytwins::ByteComparisonResult direct_matched = comparator.Compare(first, equal);
+    Require(
+        direct_matched.Succeeded() && direct_matched.contents_equal,
+        "direct byte comparison did not accept matching metadata snapshots");
+
+    const everytwins::ByteComparisonResult mismatch = comparator.Compare(
+        first,
+        first_hash.final_identity,
+        different,
+        different_hash.final_identity);
+    Require(mismatch.Succeeded() && !mismatch.contents_equal, "different files were accepted as byte-equal");
+    Require(mismatch.bytes_compared > 0U, "mismatching comparison did not inspect any bytes");
+
+    std::stop_source stop_source;
+    stop_source.request_stop();
+    const everytwins::ByteComparisonResult cancelled = comparator.Compare(
+        first,
+        first_hash.final_identity,
+        equal,
+        equal_hash.final_identity,
+        stop_source.get_token());
+    Require(
+        cancelled.status == everytwins::ByteComparisonStatus::Cancelled,
+        "cancelled byte comparison was not stopped");
+
+    std::vector<std::uint8_t> changed_equal_bytes = bytes;
+    changed_equal_bytes[17U] ^= 0x31U;
+    WriteFixtureBytes(equal_path, changed_equal_bytes);
+    const everytwins::ByteComparisonResult stale = comparator.Compare(
+        first,
+        first_hash.final_identity,
+        equal,
+        equal_hash.final_identity);
+    Require(
+        stale.status == everytwins::ByteComparisonStatus::ChangedDuringScan,
+        "byte comparison accepted a candidate changed after full hashing");
+}
+
 } // namespace
 
 int main() {
@@ -578,7 +675,7 @@ int main() {
         const char* name;
         void (*run)();
     };
-    constexpr std::array<TestCase, 14U> tests = {{
+    constexpr std::array<TestCase, 15U> tests = {{
         {"descending grouping", &TestDescendingGrouping},
         {"ascending grouping", &TestAscendingGrouping},
         {"input order violation", &TestInputOrderViolation},
@@ -593,6 +690,7 @@ int main() {
         {"small full coverage and storage thresholds", &TestSmallFileFullCoverageAndStorageThresholds},
         {"full BLAKE3 vectors and identity", &TestFullBlake3VectorsAndIdentity},
         {"full hash cancellation and stale candidate", &TestFullHashCancellationAndStaleCandidate},
+        {"byte comparison and identity", &TestByteComparisonAndIdentity},
     }};
 
     std::size_t failures{};

@@ -29,6 +29,7 @@
       "configuration": "Debug",
       "targets": [
         "everytwins_cli",
+        "everytwins_gui",
         "everytwins_core_tests"
       ]
     },
@@ -38,6 +39,7 @@
       "configuration": "Release",
       "targets": [
         "everytwins_cli",
+        "everytwins_gui",
         "everytwins_core_tests"
       ]
     }

@@ -2,7 +2,8 @@
 param(
     [ValidateSet('Debug', 'Release')]
     [string]$Configuration = 'Debug',
-    [switch]$ConfigureOnly
+    [switch]$ConfigureOnly,
+    [string[]]$Target
 )
 
 $ErrorActionPreference = 'Stop'
@@ -29,6 +30,14 @@ $buildCommand = 'call "' + $devCmd + '" -arch=x64 -host_arch=x64 >nul && cmake -
 if (-not $ConfigureOnly) {
     $buildPreset = if ($Configuration -eq 'Debug') { 'build-debug' } else { 'build-release' }
     $buildCommand += ' && cmake --build --preset ' + $buildPreset
+    if ($Target.Count -gt 0) {
+        foreach ($targetName in $Target) {
+            if ([string]::IsNullOrWhiteSpace($targetName) -or $targetName -notmatch '^[A-Za-z0-9_.-]+$') {
+                throw "Invalid CMake target name '$targetName'."
+            }
+        }
+        $buildCommand += ' --target ' + [string]::Join(' ', $Target)
+    }
 }
 
 # Codex's Windows sandbox can inherit both PATH and Path entries. MSBuild

@@ -66,11 +66,13 @@ if(MSVC)
 endif()
 
 add_library(everytwins_core STATIC
+    src/core/byte_comparator.cpp
     src/core/file_identity.cpp
     src/core/everything_client.cpp
     src/core/candidate_scope.cpp
     src/core/full_hasher.cpp
     src/core/sample_hasher.cpp
+    src/core/scan_session.cpp
     src/core/storage_class.cpp
     src/core/size_candidate_group.cpp
     $<TARGET_OBJECTS:everything_sdk3>
@@ -110,6 +112,18 @@ add_executable(everytwins_cli
 
 target_link_libraries(everytwins_cli PRIVATE everytwins_core)
 target_compile_options(everytwins_cli PRIVATE /EHsc /utf-8)
+
+add_executable(everytwins_gui WIN32
+    src/gui/main.cpp
+    src/gui/main_window.cpp
+    src/gui/everytwins_gui.manifest
+)
+
+target_link_libraries(everytwins_gui PRIVATE everytwins_core comctl32 shell32 uxtheme)
+target_compile_options(everytwins_gui PRIVATE /EHsc /utf-8)
+# Let MSVC embed manifest resource #1. CMake maps the manifest source above
+# to AdditionalManifestFiles, so this Common Controls v6 dependency is merged
+# with the generated execution-level manifest instead of being overwritten.
 
 if(BUILD_TESTING)
     add_executable(everytwins_core_tests

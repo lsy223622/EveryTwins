@@ -7,7 +7,7 @@ content verification and cleanup decisions.
 
 ## Current implementation status
 
-Milestone 4 is in progress. The repository now contains a C++20 command-line
+Milestones 1–4 are complete. The repository contains a C++20 command-line
 prototype that:
 
 * requires a locally running Everything 1.5 instance;
@@ -37,14 +37,45 @@ prototype that:
 * checks the same handle’s file identity before and after reads, reuses
   `Full` results in full mode without a second read, and reports full-hash
   duplicate groups progressively; and
-* provides `--sample-only` for an explicit candidate-only run.
+* provides `--sample-only` for an explicit candidate-only run; and
+* supplies a Win32 native GUI (`everytwins_gui`) for Milestone 5. It contains
+  scan-range, minimum-size, size-order, same-file-name, and verification-mode
+  controls; native menu, toolbar, status bar, and virtual result-list controls;
+  and a dedicated `ScanSession` worker that publishes candidate or confirmed
+  groups progressively to the UI. Pause/resume waits at safe read boundaries
+  and stop uses a `std::stop_token`; the window never directly calls
+  Everything, reads files, or deletes files from its window procedure. Its
+  embedded manifest requests the system Common Controls v6 activation context,
+  so standard controls follow the current Windows visual style; the result list
+  uses the native Explorer theme subclass.
 
-It does **not** perform strict byte-for-byte comparison, delete, enumerate the
-filesystem, or provide a GUI yet. Use `--metadata-only` for a metadata-only
-Everything smoke test.
+It does **not** delete files, enumerate the filesystem, calculate hard-link-aware
+physical reclaimable space, or provide a hash cache. The CLI does not expose
+strict byte comparison; the GUI offers it as an explicit verification mode. The
+GUI deliberately labels the two physical-space metrics as unavailable until
+their hard-link and deletion prerequisites exist; it does not substitute logical
+file size for them. Use `--metadata-only` for a metadata-only Everything smoke
+test.
 
-The planned GUI is a Win32 native UI inspired by Everything. WPF and WinUI are
-not part of the product direction.
+The GUI is a Win32 native UI inspired by Everything. WPF and WinUI are not part
+of the product direction.
+
+### GUI verification modes
+
+The **验证方式** selector keeps the verification stages explicit:
+
+* **仅元数据** shows same-size candidates without opening their content.
+* **采样哈希** reads small files completely as BLAKE3 and samples large files;
+  large-file matches remain candidates rather than confirmed duplicates.
+* **完整 BLAKE3** uses the same direct full BLAKE3 result for small files. For
+  large files it samples first, then fully hashes only matching samples.
+* **全字节比对** compares small files directly without a redundant full-hash
+  pass. Large files are sampled first, and matching samples are then compared
+  byte-for-byte. Every comparison revalidates the candidate identity before and
+  after reading.
+
+**仅匹配同名文件** is an optional case-insensitive filename partition applied
+before content verification; it never treats matching names as equal content.
 
 ## Prerequisites
 
@@ -63,6 +94,15 @@ points. From a normal PowerShell prompt:
 .\scripts\Invoke-Build.ps1 -Configuration Debug
 .\out\build\vs2022-x64\Debug\everytwins_cli.exe --metadata-only --min-size 1GiB --limit 20 --include D:\Photos
 ```
+
+The Debug GUI is at:
+
+```powershell
+.\out\build\vs2022-x64\Debug\everytwins_gui.exe
+```
+
+Starting a GUI scan performs the same content-verification work as the CLI, so
+only start one against real files when that work has been explicitly authorized.
 
 To use `cl`, `cmake`, and `ninja` interactively in the current shell, dot-source
 the environment helper first:
