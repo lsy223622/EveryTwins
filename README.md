@@ -50,7 +50,16 @@ prototype that:
   uses the native Explorer theme subclass. The native status bar continuously
   reports candidate/skip counts, checked groups, verification-stage counts, and
   confirmed groups without consuming an additional UI row; it falls back to a
-  single status pane when the window is too narrow.
+  single status pane when the window is too narrow. The same status bar also
+  reports the logical duplicate volume across all displayed groups, the logical
+  size and count of currently checked files, and the expected release total.
+  The owner-data result list occupies the body between the function area and
+  status bar, while a right-side Explorer-style preview pane shows a Shell
+  thumbnail plus filename, type, size, location, creation time, and modified
+  time for the selected group/file. The pane can be toggled from the native
+  menu; its thumbnail is fitted to the available pane width without allowing
+  the image height to exceed that width. Group rows summarize the drive roots
+  represented by their files in the path column.
 * implements Milestone 6 cleanup selection in the native GUI and
   `recycle_bin_cleanup` in the core library. Result groups can be expanded to
   their individual files and both levels have checkboxes. Checking a group
@@ -59,9 +68,10 @@ prototype that:
   unchecked path. Complete-BLAKE3 and byte-for-byte groups revalidate every
   target and retained peer by file identity immediately before cleanup, then
   respectively re-hash or compare the target again. Metadata-only and sampled
-  candidates are also selectable after an explicit warning: they are checked
-  only as current ordinary files, make no content-equality claim, and their
-  UTF-8 JSONL audit record is marked `userConfirmedCandidate:true`. The Shell
+  candidates are also selectable according to the user's chosen verification
+  strength: they are checked only as current ordinary files, make no
+  content-equality claim, and their UTF-8 JSONL audit record is marked
+  `userConfirmedCandidate:true`. The Shell
   operation explicitly uses `FOFX_RECYCLEONDELETE`; checked paths are processed
   group-by-group by a bounded background worker, listed in the status bar and
   native **清理记录…** window, and removed from the virtual list only after a
@@ -72,13 +82,13 @@ prototype that:
 It does **not** enumerate the filesystem or provide a hash cache. User-initiated
 GUI cleanup is limited to the Windows Recycle Bin and never falls back to
 permanent deletion. Content-confirmed selections receive identity and content
-revalidation; metadata/sample selections require explicit user confirmation and
-receive only the ordinary-file identity check described above. The CLI
-does not expose strict byte comparison; the GUI offers it as an explicit
-verification mode. Confirmed groups use File ID, hard-link count, and allocated
-size to calculate physical estimates; an incomplete identity leaves the metric
-unavailable rather than substituting logical file size. Use `--metadata-only`
-for a metadata-only Everything smoke test.
+revalidation; metadata/sample selections receive only the ordinary-file identity
+check described above, without an automatic upgrade to a stronger verification
+mode. The CLI does not expose strict byte comparison; the GUI offers it as an
+explicit verification mode. Cleanup audit records may use File ID, hard-link
+count, and allocated size for physical accounting; the main GUI's “预计释放”
+metric intentionally reports the total logical size of checked files. Use
+`--metadata-only` for a metadata-only Everything smoke test.
 
 The GUI is a Win32 native UI inspired by Everything. WPF and WinUI are not part
 of the product direction.

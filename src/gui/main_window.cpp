@@ -42,6 +42,7 @@ constexpr wchar_t kRangeEditorWindowClassName[] = L"EveryTwins.RangeEditor";
 constexpr wchar_t kScanDiagnosticsWindowClassName[] = L"EveryTwins.ScanDiagnostics";
 constexpr wchar_t kCleanupSelectionWindowClassName[] = L"EveryTwins.CleanupSelection";
 constexpr wchar_t kCleanupResultsWindowClassName[] = L"EveryTwins.CleanupResults";
+constexpr wchar_t kPreviewPaneWindowClassName[] = L"EveryTwins.PreviewPane";
 constexpr wchar_t kWindowTitle[] = L"EveryTwins";
 constexpr UINT kScanEventMessage = WM_APP + 101U;
 constexpr UINT kRangeEditorResultMessage = WM_APP + 102U;
@@ -50,6 +51,7 @@ constexpr UINT kCleanupSelectionClosedMessage = WM_APP + 104U;
 constexpr UINT kCleanupPlanMessage = WM_APP + 105U;
 constexpr UINT kCleanupEventMessage = WM_APP + 106U;
 constexpr UINT kCleanupResultsClosedMessage = WM_APP + 107U;
+constexpr UINT kPreviewReadyMessage = WM_APP + 108U;
 constexpr UINT_PTR kScanEventDrainTimer = 1U;
 constexpr UINT_PTR kCleanupEventDrainTimer = 2U;
 constexpr std::size_t kMaximumPendingScanEvents = 256U;
@@ -64,6 +66,29 @@ constexpr std::size_t kMaximumDiagnosticErrors = 256U;
 HWND g_active_range_editor{};
 HWND g_active_cleanup_selection{};
 
+LRESULT CALLBACK PreviewPaneWindowProcedure(
+    const HWND window,
+    const UINT message,
+    const WPARAM w_param,
+    const LPARAM l_param) {
+    switch (message) {
+    case WM_ERASEBKGND: {
+        RECT client{};
+        GetClientRect(window, &client);
+        FillRect(reinterpret_cast<HDC>(w_param), &client, GetSysColorBrush(COLOR_WINDOW));
+        return 1;
+    }
+    case WM_CTLCOLORSTATIC:
+        SetBkMode(reinterpret_cast<HDC>(w_param), TRANSPARENT);
+        SetTextColor(reinterpret_cast<HDC>(w_param), GetSysColor(COLOR_WINDOWTEXT));
+        SetBkColor(reinterpret_cast<HDC>(w_param), GetSysColor(COLOR_WINDOW));
+        return reinterpret_cast<LRESULT>(GetSysColorBrush(COLOR_WINDOW));
+    default:
+        break;
+    }
+    return DefWindowProcW(window, message, w_param, l_param);
+}
+
 constexpr int kCommandScanStart = 1001;
 constexpr int kCommandScanPause = 1002;
 constexpr int kCommandScanStop = 1003;
@@ -71,6 +96,7 @@ constexpr int kCommandAbout = 1004;
 constexpr int kCommandScanDiagnostics = 1005;
 constexpr int kCommandCleanupSelectedGroup = 1006;
 constexpr int kCommandCleanupHistory = 1007;
+constexpr int kCommandTogglePreview = 1008;
 constexpr int kControlScope = 2001;
 constexpr int kControlScopePath = 2002;
 constexpr int kControlBrowse = 2003;
@@ -80,6 +106,15 @@ constexpr int kControlResults = 2006;
 constexpr int kControlVerificationMode = 2007;
 constexpr int kControlMatchFileName = 2008;
 constexpr int kControlEditRange = 2009;
+constexpr int kControlPreviewPane = 2010;
+constexpr int kControlPreviewThumbnail = 2011;
+constexpr int kControlPreviewName = 2012;
+constexpr int kControlPreviewType = 2013;
+constexpr int kControlPreviewSize = 2014;
+constexpr int kControlPreviewLocation = 2015;
+constexpr int kControlPreviewCreated = 2016;
+constexpr int kControlPreviewModified = 2017;
+constexpr UINT kResultContextOpenPath = 0x7FFFU;
 
 constexpr int kRangeIncludeList = 3001;
 constexpr int kRangeExcludeList = 3002;
@@ -227,6 +262,8 @@ struct CleanupWorkItem final {
     std::filesystem::path path{};
     std::uint64_t logical_size{};
     std::chrono::system_clock::time_point verified_at{};
+    std::shared_ptr<const DuplicateGroup> group{};
+    std::size_t target_index{};
     RecycleBinCleanupItem item{};
 };
 
@@ -238,12 +275,18 @@ struct CleanupEvent final {
     bool completed{};
     std::size_t completed_count{};
     std::size_t total_count{};
+    bool physical_estimate_complete{};
+    std::uint64_t selected_estimated_reclaim_before_bytes{};
+    std::uint64_t selected_estimated_reclaim_after_bytes{};
 };
 
 struct CleanupHistoryEntry final {
     std::filesystem::path path{};
     std::uint64_t logical_size{};
     RecycleBinCleanupResult result{};
+    bool physical_estimate_complete{};
+    std::uint64_t selected_estimated_reclaim_before_bytes{};
+    std::uint64_t selected_estimated_reclaim_after_bytes{};
 };
 
 enum class ResultRowKind {
@@ -251,11 +294,65 @@ enum class ResultRowKind {
     File,
 };
 
+enum class ResultCheckState {
+    Unchecked,
+    Mixed,
+    Checked,
+};
+
 struct ResultDisplayRow final {
     ResultRowKind kind{ResultRowKind::Group};
     std::size_t group_index{};
     std::size_t file_index{};
 };
+
+struct PreviewData final {
+    std::uint64_t generation{};
+    std::wstring name{};
+    std::wstring type{};
+    std::wstring size{};
+    std::wstring location{};
+    std::wstring created{};
+    std::wstring modified{};
+    HBITMAP bitmap{};
+};
+
+struct SelectedFileSummary final {
+    std::uint64_t bytes{};
+    std::size_t count{};
+};
+
+[[nodiscard]] std::uint64_t SaturatingMultiply(
+    const std::uint64_t left,
+    const std::uint64_t right) {
+    const std::uint64_t maximum = (std::numeric_limits<std::uint64_t>::max)();
+    return left != 0U && right > maximum / left ? maximum : left * right;
+}
+
+[[nodiscard]] std::wstring FormatFileTimeForPreview(const FILETIME& file_time) {
+    if (file_time.dwLowDateTime == 0U && file_time.dwHighDateTime == 0U) {
+        return L"未知";
+    }
+    SYSTEMTIME utc{};
+    SYSTEMTIME local{};
+    if (FileTimeToSystemTime(&file_time, &utc) == FALSE ||
+        SystemTimeToTzSpecificLocalTime(nullptr, &utc, &local) == FALSE) {
+        return L"未知";
+    }
+    wchar_t buffer[64]{};
+    _snwprintf_s(
+        buffer,
+        _countof(buffer),
+        _TRUNCATE,
+        L"%04u-%02u-%02u %02u:%02u:%02u",
+        static_cast<unsigned>(local.wYear),
+        static_cast<unsigned>(local.wMonth),
+        static_cast<unsigned>(local.wDay),
+        static_cast<unsigned>(local.wHour),
+        static_cast<unsigned>(local.wMinute),
+        static_cast<unsigned>(local.wSecond));
+    return buffer;
+}
 
 class RangeEditorDialog final {
 public:
@@ -1047,7 +1144,7 @@ private:
     bool showing_empty_error_message_{};
 };
 
-[[nodiscard]] bool IsCleanupEligible(const DuplicateGroup& group) {
+[[nodiscard]] bool HasContentRevalidation(const DuplicateGroup& group) {
     return (group.verification == DuplicateVerification::FullBlake3 ||
             group.verification == DuplicateVerification::ByteForByte) &&
            group.files.size() >= 2U && group.verified_identities.size() == group.files.size();
@@ -1208,7 +1305,7 @@ private:
 
         instruction_ = create(
             L"STATIC",
-            L"勾选要移至回收站的路径；至少保留一个未勾选路径。每项在移动前都会重新验证。",
+            L"勾选要移至回收站的路径；至少保留一个未勾选路径。每项在移动前按当前验证方式检查。",
             SS_LEFT | SS_CENTERIMAGE | SS_ENDELLIPSIS | SS_NOPREFIX,
             0);
         verification_ = create(
@@ -1266,10 +1363,17 @@ private:
         if (!group_) {
             return L"无法读取确认信息。";
         }
-        if (group_->verification == DuplicateVerification::FullBlake3) {
+        switch (group_->verification) {
+        case DuplicateVerification::SameSizeCandidate:
+            return L"确认方式：仅元数据；移动前按本次选择执行路径检查。";
+        case DuplicateVerification::SampleHashCandidate:
+            return L"确认方式：采样哈希；移动前按本次选择执行路径检查，不自动升级验证。";
+        case DuplicateVerification::FullBlake3:
             return L"确认方式：完整 BLAKE3；移动前将重新计算目标文件的完整哈希。";
+        case DuplicateVerification::ByteForByte:
+            return L"确认方式：全字节比对；移动前将重新执行目标文件与保留文件的全字节比对。";
         }
-        return L"确认方式：全字节比对；移动前将重新执行目标文件与保留文件的全字节比对。";
+        return L"确认方式：按本次扫描选择执行。";
     }
 
     void BuildPlanAndClose() {
@@ -1301,7 +1405,7 @@ private:
             return;
         }
         for (const std::size_t target_index : plan->target_indices) {
-            const auto item = IsCleanupEligible(*group_)
+            const auto item = HasContentRevalidation(*group_)
                 ? MakeRecycleBinCleanupItem(*group_, target_index, plan->retained_index)
                 : MakeUserSelectedRecycleBinCleanupItem(*group_, target_index, plan->retained_index);
             if (!item.has_value()) {
@@ -1312,11 +1416,8 @@ private:
 
         const std::wstring confirmation =
             L"将把 " + std::to_wstring(plan->target_indices.size()) +
-            (IsCleanupEligible(*group_) ? L" 个已确认路径移到 Windows 回收站。\n\n"
-                                        : L" 个用户确认候选路径移到 Windows 回收站。\n\n") +
-            (IsCleanupEligible(*group_)
-                ? L"每个路径都会先重新验证；发生变化、内容不匹配或不满足回收站语义的项目都会保留。\n\n"
-                : L"这是未完成内容确认的候选组：将只检查路径仍是普通文件，不会验证内容相同。该选择会被审计为用户确认候选。\n\n") +
+            L" 个勾选路径移到 Windows 回收站。\n\n"
+            L"清理前会按本次扫描选择的验证方式执行相应检查；程序不会自动升级验证级别。\n\n"
             L"不满足回收站语义的项目都会保留。\n\n继续吗？";
         if (MessageBoxW(window_, confirmation.c_str(), L"确认移至回收站", MB_OKCANCEL | MB_ICONWARNING) != IDOK) {
             return;
@@ -1681,9 +1782,20 @@ private:
         }
         const std::wstring size = FormatByteCount(entry.logical_size);
         const std::wstring path = entry.path.native();
-        const std::wstring details = entry.result.message.empty()
+        std::wstring details = entry.result.message.empty()
             ? (entry.result.audit_written ? L"已写入审计记录。" : L"未提供进一步的错误信息。")
             : entry.result.message;
+        details += L" 物理预计：";
+        if (!entry.physical_estimate_complete) {
+            details += L"未完成身份确认。";
+        } else {
+            details += FormatByteCount(entry.selected_estimated_reclaim_before_bytes) +
+                       L" → " + FormatByteCount(entry.selected_estimated_reclaim_after_bytes) +
+                       L"（成功后）。";
+            if (!entry.result.Recycled()) {
+                details += L" 本项未成功移入回收站，预计值未实际扣除。";
+            }
+        }
         ListView_SetItemText(records_, row, 1, const_cast<wchar_t*>(size.c_str()));
         ListView_SetItemText(records_, row, 2, const_cast<wchar_t*>(path.c_str()));
         ListView_SetItemText(records_, row, 3, const_cast<wchar_t*>(details.c_str()));
@@ -1772,6 +1884,11 @@ private:
 class MainWindow final {
 public:
     ~MainWindow() {
+        StopPreviewWorker();
+        if (preview_bitmap_ != nullptr) {
+            DeleteObject(preview_bitmap_);
+            preview_bitmap_ = nullptr;
+        }
         if (result_state_images_ != nullptr) {
             ImageList_Destroy(result_state_images_);
             result_state_images_ = nullptr;
@@ -1986,6 +2103,11 @@ private:
                 cleanup_results_window_ = nullptr;
             }
             return 0;
+        case kPreviewReadyMessage: {
+            std::unique_ptr<PreviewData> data(reinterpret_cast<PreviewData*>(l_param));
+            ApplyPreviewData(std::move(data));
+            return 0;
+        }
         case WM_DESTROY:
             if (range_editor_window_ != nullptr && IsWindow(range_editor_window_) != FALSE) {
                 DestroyWindow(range_editor_window_);
@@ -2001,6 +2123,8 @@ private:
             }
             StopCleanupAndDiscardPendingEvents();
             StopSessionAndDiscardPendingEvents();
+            StopPreviewWorker();
+            DiscardPendingPreviewMessages();
             if (ui_font_ != nullptr) {
                 DeleteObject(ui_font_);
                 ui_font_ = nullptr;
@@ -2015,6 +2139,17 @@ private:
 
     [[nodiscard]] bool CreateControls() {
         UpdateUiFont(GetDpiForWindow(hwnd_));
+        WNDCLASSEXW preview_class{};
+        preview_class.cbSize = sizeof(preview_class);
+        preview_class.style = CS_HREDRAW | CS_VREDRAW;
+        preview_class.lpfnWndProc = PreviewPaneWindowProcedure;
+        preview_class.hInstance = GetModuleHandleW(nullptr);
+        preview_class.hCursor = LoadCursorW(nullptr, IDC_ARROW);
+        preview_class.hbrBackground = reinterpret_cast<HBRUSH>(COLOR_WINDOW + 1);
+        preview_class.lpszClassName = kPreviewPaneWindowClassName;
+        if (RegisterClassExW(&preview_class) == 0 && GetLastError() != ERROR_CLASS_ALREADY_EXISTS) {
+            return false;
+        }
         const auto create = [&](const wchar_t* class_name, const wchar_t* text, const DWORD style, const int id) {
             const HWND control = CreateWindowExW(
                 0,
@@ -2122,6 +2257,76 @@ private:
             AddResultColumn(index, kResultColumns[index]);
         }
 
+        preview_pane_ = CreateWindowExW(
+            WS_EX_CLIENTEDGE,
+            kPreviewPaneWindowClassName,
+            L"",
+            WS_CHILD | WS_VISIBLE | WS_CLIPCHILDREN,
+            0,
+            0,
+            0,
+            0,
+            hwnd_,
+            reinterpret_cast<HMENU>(static_cast<INT_PTR>(kControlPreviewPane)),
+            nullptr,
+            nullptr);
+        if (preview_pane_ == nullptr) {
+            return false;
+        }
+        const auto create_preview_child = [&](const wchar_t* text, const DWORD style, const int id) {
+            const HWND control = CreateWindowExW(
+                0,
+                L"STATIC",
+                text,
+                WS_CHILD | WS_VISIBLE | style,
+                0,
+                0,
+                0,
+                0,
+                preview_pane_,
+                reinterpret_cast<HMENU>(static_cast<INT_PTR>(id)),
+                nullptr,
+                nullptr);
+            if (control != nullptr) {
+                SendMessageW(control, WM_SETFONT, reinterpret_cast<WPARAM>(ui_font_), TRUE);
+            }
+            return control;
+        };
+        preview_title_ = create_preview_child(L"预览", SS_LEFT | SS_CENTERIMAGE | SS_NOPREFIX, 0);
+        preview_thumbnail_ = create_preview_child(
+            L"",
+            SS_BITMAP | SS_CENTERIMAGE,
+            kControlPreviewThumbnail);
+        preview_name_ = create_preview_child(
+            L"文件名：未选择文件",
+            SS_LEFT | SS_ENDELLIPSIS | SS_NOPREFIX,
+            kControlPreviewName);
+        preview_type_ = create_preview_child(
+            L"类型：",
+            SS_LEFT | SS_ENDELLIPSIS | SS_NOPREFIX,
+            kControlPreviewType);
+        preview_size_ = create_preview_child(
+            L"大小：",
+            SS_LEFT | SS_ENDELLIPSIS | SS_NOPREFIX,
+            kControlPreviewSize);
+        preview_location_ = create_preview_child(
+            L"位置：",
+            SS_LEFT | SS_ENDELLIPSIS | SS_NOPREFIX,
+            kControlPreviewLocation);
+        preview_created_ = create_preview_child(
+            L"创建日期：",
+            SS_LEFT | SS_ENDELLIPSIS | SS_NOPREFIX,
+            kControlPreviewCreated);
+        preview_modified_ = create_preview_child(
+            L"修改日期：",
+            SS_LEFT | SS_ENDELLIPSIS | SS_NOPREFIX,
+            kControlPreviewModified);
+        if (preview_title_ == nullptr || preview_thumbnail_ == nullptr || preview_name_ == nullptr ||
+            preview_type_ == nullptr || preview_size_ == nullptr || preview_location_ == nullptr ||
+            preview_created_ == nullptr || preview_modified_ == nullptr) {
+            return false;
+        }
+
         logical_metric_ = create(
             L"STATIC",
             L"逻辑重复数据：0 B",
@@ -2129,14 +2334,17 @@ private:
             0);
         reclaimable_metric_ = create(
             L"STATIC",
-            L"最大预计可释放分配空间：待硬链接/物理空间统计完成后提供",
+            L"预计释放：0 B",
             SS_LEFT | SS_CENTERIMAGE | SS_ENDELLIPSIS | SS_NOPREFIX,
             0);
         selected_metric_ = create(
             L"STATIC",
-            L"当前选择预计释放（按卷，实际分配）：没有待回收项",
+            L"当前选择：没有待回收项",
             SS_LEFT | SS_CENTERIMAGE | SS_ENDELLIPSIS | SS_NOPREFIX,
             0);
+        for (const HWND metric : {logical_metric_, reclaimable_metric_, selected_metric_}) {
+            ShowWindow(metric, SW_HIDE);
+        }
         status_ = CreateWindowExW(
             0,
             STATUSCLASSNAMEW,
@@ -2168,6 +2376,11 @@ private:
         AppendMenuW(menu, MF_STRING, kCommandScanPause, L"暂停");
         AppendMenuW(menu, MF_STRING, kCommandScanStop, L"停止");
         AppendMenuW(menu, MF_STRING, kCommandScanDiagnostics, L"扫描统计…");
+        AppendMenuW(
+            menu,
+            MF_STRING | (preview_visible_ ? MF_CHECKED : 0U),
+            kCommandTogglePreview,
+            L"预览窗格");
         AppendMenuW(menu, MF_STRING, kCommandCleanupSelectedGroup, L"清理选中组…");
         AppendMenuW(menu, MF_STRING, kCommandCleanupHistory, L"清理记录…");
         HMENU help_menu = CreatePopupMenu();
@@ -2221,6 +2434,41 @@ private:
         }
     }
 
+    [[nodiscard]] std::wstring GroupDriveSummary(const DuplicateGroup& group) const {
+        std::vector<std::wstring> drives;
+        for (const FileMetadata& file : group.files) {
+            std::wstring drive = file.path.root_name().native();
+            if (drive.empty()) {
+                const std::wstring path = file.path.native();
+                if (path.size() >= 2U && path[1] == L':') {
+                    drive = path.substr(0, 2);
+                }
+            }
+            if (drive.empty()) {
+                continue;
+            }
+            const std::wstring normalized = Lowercase(drive);
+            const bool already_present = std::any_of(
+                drives.begin(),
+                drives.end(),
+                [&normalized](const std::wstring& existing) {
+                    return Lowercase(existing) == normalized;
+                });
+            if (!already_present) {
+                drives.push_back(std::move(drive));
+            }
+        }
+
+        std::wstring summary;
+        for (const std::wstring& drive : drives) {
+            if (!summary.empty()) {
+                summary += L"、";
+            }
+            summary += drive;
+        }
+        return summary;
+    }
+
     void ApplyUiFontToControls() const {
         if (ui_font_ == nullptr) {
             return;
@@ -2239,6 +2487,15 @@ private:
                  verification_combo_,
                  match_file_name_,
                  results_,
+                 preview_pane_,
+                 preview_title_,
+                 preview_thumbnail_,
+                 preview_name_,
+                 preview_type_,
+                 preview_size_,
+                 preview_location_,
+                 preview_created_,
+                 preview_modified_,
                  logical_metric_,
                  reclaimable_metric_,
                  selected_metric_,
@@ -2298,14 +2555,14 @@ private:
         if (side <= 0) {
             return;
         }
-        HIMAGELIST image_list = ImageList_Create(side, side, ILC_COLOR32, 2, 0);
+        HIMAGELIST image_list = ImageList_Create(side, side, ILC_COLOR32, 3, 0);
         if (image_list == nullptr) {
             return;
         }
 
         HTHEME theme = OpenThemeData(results_, L"Button");
         bool success = true;
-        for (const int state : {CBS_UNCHECKEDNORMAL, CBS_CHECKEDNORMAL}) {
+        for (const int state : {CBS_UNCHECKEDNORMAL, CBS_MIXEDNORMAL, CBS_CHECKEDNORMAL}) {
             HDC device_context = CreateCompatibleDC(nullptr);
             if (device_context == nullptr) {
                 success = false;
@@ -2349,7 +2606,7 @@ private:
                     nullptr);
             }
             if (FAILED(draw_result)) {
-                UINT frame_state = DFCS_BUTTONCHECK;
+                UINT frame_state = state == CBS_MIXEDNORMAL ? DFCS_BUTTON3STATE : DFCS_BUTTONCHECK;
                 if (state == CBS_CHECKEDNORMAL) {
                     frame_state |= DFCS_CHECKED;
                 }
@@ -2461,17 +2718,22 @@ private:
             : second_row_y + row_height + gap;
         const int verification_x = verification_fits_second_row ? verification_label_x : margin;
         const int controls_bottom = verification_y + row_height;
-        const int metric_gap = ScaleForDpi(2, dpi);
-        const int metrics_height = row_height * 3 + metric_gap * 2;
         SendMessageW(status_, SB_SETMINHEIGHT, row_height, 0);
         SendMessageW(status_, WM_SIZE, 0, 0);
         UpdateStatusBar();
         RECT status_rect{};
         GetWindowRect(status_, &status_rect);
         const int status_height = status_rect.bottom - status_rect.top;
-        const int metrics_y = (std::max)(controls_bottom + gap, client_height - status_height - metrics_height);
-        const int list_y = controls_bottom + gap;
-        const int list_height = (std::max)(row_height * 3, metrics_y - list_y - gap);
+        const int list_y = controls_bottom;
+        const int body_height = (std::max)(0, client_height - status_height - list_y);
+        const int splitter_width = ScaleForDpi(5, dpi);
+        const int preview_width = ScaleForDpi(300, dpi);
+        const int minimum_results_width = ScaleForDpi(520, dpi);
+        const bool preview_fits = preview_visible_ &&
+            client_width >= minimum_results_width + splitter_width + preview_width;
+        const int visible_preview_width = preview_fits ? preview_width : 0;
+        const int visible_splitter_width = preview_fits ? splitter_width : 0;
+        const int list_width = (std::max)(0, client_width - visible_preview_width - visible_splitter_width);
 
         SetComboBoxSelectionHeight(scope_combo_, row_height);
         SetComboBoxSelectionHeight(scope_path_, row_height);
@@ -2505,10 +2767,65 @@ private:
         MoveWindow(verification_label_, verification_x, verification_y, verification_label_width, row_height, TRUE);
         MoveWindow(verification_combo_, verification_x + verification_label_width, verification_y, verification_combo_width, row_height, TRUE);
 
-        MoveWindow(results_, margin, list_y, client_width - 2 * margin, list_height, TRUE);
-        MoveWindow(logical_metric_, margin, metrics_y, client_width - 2 * margin, row_height, TRUE);
-        MoveWindow(reclaimable_metric_, margin, metrics_y + row_height + metric_gap, client_width - 2 * margin, row_height, TRUE);
-        MoveWindow(selected_metric_, margin, metrics_y + (row_height + metric_gap) * 2, client_width - 2 * margin, row_height, TRUE);
+        // The virtual result list is the main window body. Keep it flush with
+        // the client edges so the layout reads like Everything rather than a
+        // bordered panel floating inside a metrics area.
+        MoveWindow(results_, 0, list_y, list_width, body_height, TRUE);
+        ShowWindow(preview_pane_, preview_fits ? SW_SHOWNA : SW_HIDE);
+        if (preview_fits) {
+            const int preview_x = list_width + visible_splitter_width;
+            MoveWindow(preview_pane_, preview_x, list_y, visible_preview_width, body_height, TRUE);
+            RECT preview_client{};
+            GetClientRect(preview_pane_, &preview_client);
+            const int preview_padding = ScaleForDpi(12, dpi);
+            const int preview_inner_width = (std::max)(0, static_cast<int>(preview_client.right) - 2 * preview_padding);
+            const int previous_thumbnail_request_width = preview_thumbnail_request_width_;
+            preview_thumbnail_request_width_ = preview_inner_width;
+            MoveWindow(
+                preview_title_,
+                preview_padding,
+                preview_padding,
+                preview_inner_width,
+                row_height,
+                TRUE);
+            const int thumbnail_gap = gap;
+            const int thumbnail_y = preview_padding + row_height + thumbnail_gap;
+            const int detail_height = (std::max)(MeasureTextHeight() + ScaleForDpi(4, dpi), row_height);
+            const int detail_space = detail_height * 6;
+            const int thumbnail_height = (std::min)(
+                preview_inner_width,
+                (std::max)(
+                    0,
+                    static_cast<int>(preview_client.bottom) - thumbnail_y - preview_padding -
+                        detail_space - thumbnail_gap));
+            MoveWindow(
+                preview_thumbnail_,
+                preview_padding,
+                thumbnail_y,
+                preview_inner_width,
+                thumbnail_height,
+                TRUE);
+            int details_y = thumbnail_y + thumbnail_height + gap;
+            for (const HWND detail : {
+                     preview_name_,
+                     preview_type_,
+                     preview_size_,
+                     preview_location_,
+                     preview_created_,
+                     preview_modified_}) {
+                MoveWindow(detail, preview_padding, details_y, preview_inner_width, detail_height, TRUE);
+                details_y += detail_height;
+            }
+            if (previous_thumbnail_request_width != 0 &&
+                previous_thumbnail_request_width != preview_inner_width) {
+                UpdatePreviewFromSelection();
+            }
+        } else {
+            preview_thumbnail_request_width_ = 0;
+        }
+        for (const HWND metric : {logical_metric_, reclaimable_metric_, selected_metric_}) {
+            ShowWindow(metric, SW_HIDE);
+        }
     }
 
     void HandleCommand(const int command, const int notification) {
@@ -2525,6 +2842,18 @@ private:
         case kCommandScanDiagnostics:
             ShowScanDiagnostics();
             return;
+        case kCommandTogglePreview: {
+            preview_visible_ = !preview_visible_;
+            if (HMENU menu = GetMenu(hwnd_); menu != nullptr) {
+                CheckMenuItem(
+                    menu,
+                    kCommandTogglePreview,
+                    MF_BYCOMMAND | (preview_visible_ ? MF_CHECKED : MF_UNCHECKED));
+            }
+            LayoutControls();
+            UpdatePreviewFromSelection();
+            return;
+        }
         case kCommandCleanupSelectedGroup:
             ShowCleanupSelection();
             return;
@@ -2575,6 +2904,340 @@ private:
         if (reinterpret_cast<INT_PTR>(result) <= 32) {
             SetStatus(L"无法用系统默认方式打开文件：" + path.native());
         }
+    }
+
+    void OpenResultPath(const std::filesystem::path& path) {
+        const std::filesystem::path folder = path.parent_path();
+        if (folder.empty()) {
+            SetStatus(L"无法定位文件所在路径：" + path.native());
+            return;
+        }
+        const HINSTANCE result = ShellExecuteW(
+            hwnd_,
+            L"open",
+            folder.c_str(),
+            nullptr,
+            nullptr,
+            SW_SHOWNORMAL);
+        if (reinterpret_cast<INT_PTR>(result) <= 32) {
+            SetStatus(L"无法打开文件所在路径：" + folder.native());
+        }
+    }
+
+    [[nodiscard]] HBITMAP LoadPreviewBitmap(const std::filesystem::path& path, const int side) const {
+        if (path.empty() || side <= 0) {
+            return nullptr;
+        }
+        const HRESULT com_result = CoInitializeEx(nullptr, COINIT_APARTMENTTHREADED);
+        const bool uninitialize_com = SUCCEEDED(com_result);
+        if (FAILED(com_result) && com_result != RPC_E_CHANGED_MODE) {
+            return nullptr;
+        }
+
+        IShellItem* shell_item = nullptr;
+        IShellItemImageFactory* image_factory = nullptr;
+        HBITMAP bitmap = nullptr;
+        const auto cleanup = [&] {
+            if (image_factory != nullptr) {
+                image_factory->Release();
+            }
+            if (shell_item != nullptr) {
+                shell_item->Release();
+            }
+            if (uninitialize_com) {
+                CoUninitialize();
+            }
+        };
+
+        HRESULT result = SHCreateItemFromParsingName(path.c_str(), nullptr, IID_PPV_ARGS(&shell_item));
+        if (SUCCEEDED(result) && shell_item != nullptr) {
+            result = shell_item->QueryInterface(IID_PPV_ARGS(&image_factory));
+        }
+        if (SUCCEEDED(result) && image_factory != nullptr) {
+            const SIZE requested_size{side, side};
+            constexpr SIIGBF thumbnail_flags =
+                static_cast<SIIGBF>(SIIGBF_BIGGERSIZEOK | SIIGBF_RESIZETOFIT | SIIGBF_THUMBNAILONLY);
+            result = image_factory->GetImage(requested_size, thumbnail_flags, &bitmap);
+            if (FAILED(result) || bitmap == nullptr) {
+                // Files without a registered thumbnail handler still have a
+                // useful Explorer-style shell icon.
+                bitmap = nullptr;
+                result = image_factory->GetImage(
+                    requested_size,
+                    static_cast<SIIGBF>(SIIGBF_BIGGERSIZEOK | SIIGBF_RESIZETOFIT | SIIGBF_ICONONLY),
+                    &bitmap);
+            }
+        }
+        cleanup();
+        return SUCCEEDED(result) ? bitmap : nullptr;
+    }
+
+    [[nodiscard]] HBITMAP FitPreviewBitmap(HBITMAP bitmap, const int box_side) const {
+        if (bitmap == nullptr || box_side <= 0) {
+            return bitmap;
+        }
+        BITMAP source_info{};
+        if (GetObjectW(bitmap, sizeof(source_info), &source_info) == 0 ||
+            source_info.bmWidth <= 0 || source_info.bmHeight <= 0) {
+            return bitmap;
+        }
+
+        int target_width = box_side;
+        int target_height = box_side;
+        if (source_info.bmWidth >= source_info.bmHeight) {
+            target_height = (std::max)(
+                1,
+                MulDiv(source_info.bmHeight, box_side, source_info.bmWidth));
+        } else {
+            target_width = (std::max)(
+                1,
+                MulDiv(source_info.bmWidth, box_side, source_info.bmHeight));
+        }
+        if (target_width == source_info.bmWidth && target_height == source_info.bmHeight) {
+            return bitmap;
+        }
+
+        HDC screen = GetDC(nullptr);
+        if (screen == nullptr) {
+            return bitmap;
+        }
+        HDC source = CreateCompatibleDC(screen);
+        HDC target = CreateCompatibleDC(screen);
+        HBITMAP scaled = CreateCompatibleBitmap(screen, target_width, target_height);
+        if (source == nullptr || target == nullptr || scaled == nullptr) {
+            if (scaled != nullptr) {
+                DeleteObject(scaled);
+            }
+            if (source != nullptr) {
+                DeleteDC(source);
+            }
+            if (target != nullptr) {
+                DeleteDC(target);
+            }
+            ReleaseDC(nullptr, screen);
+            return bitmap;
+        }
+
+        const HGDIOBJ previous_source = SelectObject(source, bitmap);
+        const HGDIOBJ previous_target = SelectObject(target, scaled);
+        SetStretchBltMode(target, HALFTONE);
+        SetBrushOrgEx(target, 0, 0, nullptr);
+        const BOOL stretch_result = StretchBlt(
+            target,
+            0,
+            0,
+            target_width,
+            target_height,
+            source,
+            0,
+            0,
+            source_info.bmWidth,
+            source_info.bmHeight,
+            SRCCOPY);
+        SelectObject(source, previous_source);
+        SelectObject(target, previous_target);
+        DeleteDC(source);
+        DeleteDC(target);
+        ReleaseDC(nullptr, screen);
+        if (stretch_result == FALSE) {
+            DeleteObject(scaled);
+            return bitmap;
+        }
+        DeleteObject(bitmap);
+        return scaled;
+    }
+
+    void SetPreviewBitmap(HBITMAP bitmap) {
+        if (preview_thumbnail_ == nullptr) {
+            if (bitmap != nullptr) {
+                DeleteObject(bitmap);
+            }
+            return;
+        }
+        if (preview_bitmap_ != nullptr) {
+            SendMessageW(preview_thumbnail_, STM_SETIMAGE, IMAGE_BITMAP, 0);
+            DeleteObject(preview_bitmap_);
+            preview_bitmap_ = nullptr;
+        }
+        preview_bitmap_ = bitmap;
+        SendMessageW(
+            preview_thumbnail_,
+            STM_SETIMAGE,
+            IMAGE_BITMAP,
+            reinterpret_cast<LPARAM>(preview_bitmap_));
+    }
+
+    void ClearPreview() {
+        SetPreviewBitmap(nullptr);
+        if (preview_name_ != nullptr) {
+            SetWindowTextW(preview_name_, L"文件名：未选择文件");
+        }
+        if (preview_type_ != nullptr) {
+            SetWindowTextW(preview_type_, L"类型：");
+        }
+        if (preview_size_ != nullptr) {
+            SetWindowTextW(preview_size_, L"大小：");
+        }
+        if (preview_location_ != nullptr) {
+            SetWindowTextW(preview_location_, L"位置：");
+        }
+        if (preview_created_ != nullptr) {
+            SetWindowTextW(preview_created_, L"创建日期：");
+        }
+        if (preview_modified_ != nullptr) {
+            SetWindowTextW(preview_modified_, L"修改日期：");
+        }
+    }
+
+    [[nodiscard]] std::unique_ptr<PreviewData> BuildPreviewData(
+        const FileMetadata& file,
+        const std::uint64_t generation,
+        const int thumbnail_side) const {
+        auto data = std::make_unique<PreviewData>();
+        data->generation = generation;
+        const std::filesystem::path& path = file.path;
+        data->name = path.filename().empty() ? path.native() : path.filename().native();
+        data->location = path.parent_path().native();
+        WIN32_FILE_ATTRIBUTE_DATA attributes{};
+        const bool attributes_available =
+            GetFileAttributesExW(path.c_str(), GetFileExInfoStandard, &attributes) != FALSE;
+        std::uint64_t size = file.size;
+        FILETIME created_time{};
+        FILETIME modified_time = file.modified_time;
+        if (attributes_available) {
+            const ULARGE_INTEGER file_size{
+                attributes.nFileSizeLow,
+                attributes.nFileSizeHigh};
+            size = file_size.QuadPart;
+            created_time = attributes.ftCreationTime;
+            modified_time = attributes.ftLastWriteTime;
+        }
+
+        SHFILEINFOW file_info{};
+        if (SHGetFileInfoW(
+                path.c_str(),
+                0,
+                &file_info,
+                sizeof(file_info),
+                SHGFI_TYPENAME) != 0) {
+            data->type = file_info.szTypeName;
+        }
+        if (data->type.empty()) {
+            data->type = path.extension().native();
+            if (data->type.empty()) {
+                data->type = L"文件";
+            }
+        }
+        data->size = FormatByteCount(size);
+        data->created = FormatFileTimeForPreview(created_time);
+        data->modified = FormatFileTimeForPreview(modified_time);
+        data->bitmap = FitPreviewBitmap(LoadPreviewBitmap(path, thumbnail_side), thumbnail_side);
+        return data;
+    }
+
+    void StopPreviewWorker() {
+        ++preview_generation_;
+        if (preview_worker_.joinable()) {
+            preview_worker_.request_stop();
+            preview_worker_.join();
+        }
+    }
+
+    void DiscardPendingPreviewMessages() {
+        MSG message{};
+        while (PeekMessageW(
+                   &message,
+                   hwnd_,
+                   kPreviewReadyMessage,
+                   kPreviewReadyMessage,
+                   PM_REMOVE) != FALSE) {
+            std::unique_ptr<PreviewData> data(reinterpret_cast<PreviewData*>(message.lParam));
+            if (data && data->bitmap != nullptr) {
+                DeleteObject(data->bitmap);
+                data->bitmap = nullptr;
+            }
+        }
+    }
+
+    void ApplyPreviewData(std::unique_ptr<PreviewData> data) {
+        if (!data) {
+            return;
+        }
+        if (data->generation != preview_generation_) {
+            if (data->bitmap != nullptr) {
+                DeleteObject(data->bitmap);
+            }
+            return;
+        }
+        SetWindowTextW(preview_name_, (L"文件名：" + data->name).c_str());
+        SetWindowTextW(preview_type_, (L"类型：" + data->type).c_str());
+        SetWindowTextW(preview_size_, (L"大小：" + data->size).c_str());
+        SetWindowTextW(preview_location_, (L"位置：" + data->location).c_str());
+        SetWindowTextW(preview_created_, (L"创建日期：" + data->created).c_str());
+        SetWindowTextW(preview_modified_, (L"修改日期：" + data->modified).c_str());
+        SetPreviewBitmap(data->bitmap);
+        data->bitmap = nullptr;
+    }
+
+    void UpdatePreviewFromSelection() {
+        if (preview_pane_ == nullptr || !preview_visible_) {
+            StopPreviewWorker();
+            return;
+        }
+        const int selected = ListView_GetNextItem(results_, -1, LVNI_SELECTED);
+        if (selected < 0 || static_cast<std::size_t>(selected) >= result_display_rows_.size()) {
+            StopPreviewWorker();
+            ClearPreview();
+            return;
+        }
+        const ResultDisplayRow& row = result_display_rows_[static_cast<std::size_t>(selected)];
+        if (row.group_index >= result_groups_.size() || !result_groups_[row.group_index] ||
+            result_groups_[row.group_index]->files.empty()) {
+            StopPreviewWorker();
+            ClearPreview();
+            return;
+        }
+        const DuplicateGroup& group = *result_groups_[row.group_index];
+        const std::size_t file_index = row.kind == ResultRowKind::File ? row.file_index : 0U;
+        if (file_index >= group.files.size()) {
+            StopPreviewWorker();
+            ClearPreview();
+            return;
+        }
+        const FileMetadata file = group.files[file_index];
+        StopPreviewWorker();
+        const std::uint64_t generation = preview_generation_;
+        const UINT dpi = GetDpiForWindow(hwnd_);
+        const int thumbnail_side = preview_thumbnail_request_width_ > 0
+            ? preview_thumbnail_request_width_
+            : ScaleForDpi(300, dpi);
+        SetPreviewBitmap(nullptr);
+        SetWindowTextW(preview_name_, L"文件名：正在加载预览…");
+        SetWindowTextW(preview_type_, L"类型：");
+        SetWindowTextW(preview_size_, L"大小：");
+        SetWindowTextW(preview_location_, L"位置：");
+        SetWindowTextW(preview_created_, L"创建日期：");
+        SetWindowTextW(preview_modified_, L"修改日期：");
+        preview_worker_ = std::jthread([this, file, generation, thumbnail_side](const std::stop_token stop_token) {
+            if (stop_token.stop_requested()) {
+                return;
+            }
+            std::unique_ptr<PreviewData> data =
+                BuildPreviewData(file, generation, thumbnail_side);
+            if (stop_token.stop_requested()) {
+                if (data->bitmap != nullptr) {
+                    DeleteObject(data->bitmap);
+                }
+                return;
+            }
+            PreviewData* raw = data.release();
+            if (PostMessageW(hwnd_, kPreviewReadyMessage, 0, reinterpret_cast<LPARAM>(raw)) == FALSE) {
+                if (raw->bitmap != nullptr) {
+                    DeleteObject(raw->bitmap);
+                }
+                delete raw;
+            }
+        });
     }
 
     void ShowResultFileContextMenu(const std::filesystem::path& path, const POINT client_point) {
@@ -2641,11 +3304,18 @@ private:
 
         popup_menu = CreatePopupMenu();
         if (popup_menu == nullptr ||
-            FAILED(context_menu->QueryContextMenu(popup_menu, 0, 1, 0x7FFF, CMF_NORMAL))) {
+            FAILED(context_menu->QueryContextMenu(popup_menu, 0, 1, kResultContextOpenPath - 1U, CMF_NORMAL))) {
             cleanup();
             SetStatus(L"无法创建系统右键菜单：" + path.native());
             return;
         }
+        InsertMenuW(
+            popup_menu,
+            0,
+            MF_BYPOSITION | MF_STRING,
+            kResultContextOpenPath,
+            L"打开路径");
+        InsertMenuW(popup_menu, 1, MF_BYPOSITION | MF_SEPARATOR, 0, nullptr);
         const UINT selected_command = TrackPopupMenu(
             popup_menu,
             TPM_RETURNCMD | TPM_RIGHTBUTTON,
@@ -2654,7 +3324,9 @@ private:
             0,
             hwnd_,
             nullptr);
-        if (selected_command != 0U) {
+        if (selected_command == kResultContextOpenPath) {
+            OpenResultPath(path);
+        } else if (selected_command != 0U) {
             CMINVOKECOMMANDINFOEX invoke{};
             invoke.cbSize = sizeof(invoke);
             invoke.fMask = CMIC_MASK_UNICODE;
@@ -2672,6 +3344,11 @@ private:
             return 0;
         }
         if (notification->code == LVN_ITEMCHANGED) {
+            const auto* changed = reinterpret_cast<const NMLISTVIEW*>(notification);
+            if ((changed->uChanged & LVIF_STATE) != 0U &&
+                ((changed->uOldState ^ changed->uNewState) & LVIS_SELECTED) != 0U) {
+                UpdatePreviewFromSelection();
+            }
             UpdateCleanupCommand();
             return 0;
         }
@@ -2698,7 +3375,7 @@ private:
                 const int hit_item = ListView_SubItemHitTest(results_, &hit);
                 if (hit_item == activated->iItem && hit.iSubItem == 0) {
                     const std::size_t row_index = static_cast<std::size_t>(activated->iItem);
-                    SetResultRowChecked(row_index, !IsResultRowChecked(row_index));
+                    ToggleResultRowChecked(row_index);
                 }
             }
             return 0;
@@ -2709,7 +3386,7 @@ private:
                 const int selected = ListView_GetNextItem(results_, -1, LVNI_SELECTED);
                 if (selected >= 0 && static_cast<std::size_t>(selected) < result_display_rows_.size()) {
                     const std::size_t row_index = static_cast<std::size_t>(selected);
-                    SetResultRowChecked(row_index, !IsResultRowChecked(row_index));
+                    ToggleResultRowChecked(row_index);
                 }
             }
             return 0;
@@ -2734,7 +3411,15 @@ private:
                     result_group_expanded_[row.group_index] = !result_group_expanded_[row.group_index];
                     RebuildResultDisplayRows();
                 } else {
-                    OpenResultFile(result_groups_[row.group_index]->files[row.file_index].path);
+                    const std::filesystem::path path = result_groups_[row.group_index]->files[row.file_index].path;
+                    LVHITTESTINFO hit{};
+                    hit.pt = activated->ptAction;
+                    ListView_SubItemHitTest(results_, &hit);
+                    if (hit.iItem == activated->iItem && hit.iSubItem == 2) {
+                        OpenResultPath(path);
+                    } else {
+                        OpenResultFile(path);
+                    }
                 }
             }
             return 0;
@@ -2751,8 +3436,11 @@ private:
         const DuplicateGroup& group = *result_groups_[row.group_index];
         display->item.mask |= LVIF_STATE;
         display->item.stateMask = LVIS_STATEIMAGEMASK;
-        display->item.state = INDEXTOSTATEIMAGEMASK(IsResultRowChecked(
-            static_cast<std::size_t>(display->item.iItem)) ? 2 : 1);
+        const ResultCheckState check_state = ResultRowCheckState(static_cast<std::size_t>(display->item.iItem));
+        display->item.state = INDEXTOSTATEIMAGEMASK(
+            check_state == ResultCheckState::Unchecked
+                ? 1
+                : check_state == ResultCheckState::Mixed ? 2 : 3);
         if ((display->item.mask & LVIF_TEXT) == 0U) {
             return 0;
         }
@@ -2798,9 +3486,7 @@ private:
             }
             break;
         case 2:
-            if (!group.files.empty()) {
-                text = group.files.front().path.parent_path().native();
-            }
+            text = GroupDriveSummary(group);
             break;
         case 3:
             text = FormatByteCount(group.file_size);
@@ -2852,6 +3538,7 @@ private:
         ListView_SetItemCountEx(results_, item_count, LVSICF_NOINVALIDATEALL | LVSICF_NOSCROLL);
         ApplyResultCheckStates();
         InvalidateRect(results_, nullptr, FALSE);
+        UpdatePreviewFromSelection();
     }
 
     [[nodiscard]] std::size_t RetainedFileIndex(const std::size_t group_index) const {
@@ -2863,22 +3550,34 @@ private:
             group.files.begin());
     }
 
-    [[nodiscard]] bool IsResultRowChecked(const std::size_t row_index) const {
+    [[nodiscard]] ResultCheckState ResultRowCheckState(const std::size_t row_index) const {
         if (row_index >= result_display_rows_.size()) {
-            return false;
+            return ResultCheckState::Unchecked;
         }
         const ResultDisplayRow& row = result_display_rows_[row_index];
         const std::vector<bool>& checked = result_file_checked_[row.group_index];
+        if (row.kind == ResultRowKind::File) {
+            return row.file_index < checked.size() && checked[row.file_index]
+                ? ResultCheckState::Checked
+                : ResultCheckState::Unchecked;
+        }
         const std::size_t checked_count = static_cast<std::size_t>(std::count(checked.begin(), checked.end(), true));
-        return row.kind == ResultRowKind::Group
-            ? !checked.empty() && checked_count == checked.size() - 1U
-            : row.file_index < checked.size() && checked[row.file_index];
+        if (checked_count == 0U) {
+            return ResultCheckState::Unchecked;
+        }
+        return checked_count == checked.size() ? ResultCheckState::Checked : ResultCheckState::Mixed;
+    }
+
+    [[nodiscard]] bool IsResultRowChecked(const std::size_t row_index) const {
+        return ResultRowCheckState(row_index) == ResultCheckState::Checked;
     }
 
     void DrawResultCheckbox(const NMLVCUSTOMDRAW& custom, const std::size_t row_index) const {
-        const bool checked = IsResultRowChecked(row_index);
+        const ResultCheckState check_state = ResultRowCheckState(row_index);
         const UINT dpi = GetDpiForWindow(hwnd_);
-        const int state = checked ? CBS_CHECKEDNORMAL : CBS_UNCHECKEDNORMAL;
+        const int state = check_state == ResultCheckState::Unchecked
+            ? CBS_UNCHECKEDNORMAL
+            : check_state == ResultCheckState::Mixed ? CBS_MIXEDNORMAL : CBS_CHECKEDNORMAL;
         HTHEME theme = OpenThemeData(results_, L"Button");
         RECT box = custom.nmcd.rc;
         if (!ListView_GetSubItemRect(
@@ -2914,8 +3613,8 @@ private:
         box.top += ((box.bottom - box.top) - glyph.cy) / 2;
         box.right = box.left + glyph.cx;
         box.bottom = box.top + glyph.cy;
-        UINT frame_state = DFCS_BUTTONCHECK;
-        if (checked) {
+        UINT frame_state = check_state == ResultCheckState::Mixed ? DFCS_BUTTON3STATE : DFCS_BUTTONCHECK;
+        if (check_state == ResultCheckState::Checked) {
             frame_state |= DFCS_CHECKED;
         }
         DrawFrameControl(custom.nmcd.hdc, &box, DFC_BUTTON, frame_state);
@@ -2952,6 +3651,23 @@ private:
         UpdateCleanupCommand();
     }
 
+    void ToggleResultRowChecked(const std::size_t row_index) {
+        if (row_index >= result_display_rows_.size()) {
+            return;
+        }
+        const ResultDisplayRow& row = result_display_rows_[row_index];
+        if (row.kind == ResultRowKind::Group) {
+            const std::vector<bool>& group_checked = result_file_checked_[row.group_index];
+            const bool any_checked = std::any_of(
+                group_checked.begin(),
+                group_checked.end(),
+                [](const bool value) { return value; });
+            SetResultRowChecked(row_index, !any_checked);
+            return;
+        }
+        SetResultRowChecked(row_index, !IsResultRowChecked(row_index));
+    }
+
     [[nodiscard]] bool HasCheckedResultFiles() const {
         return std::any_of(
             result_file_checked_.begin(),
@@ -2962,6 +3678,8 @@ private:
     }
 
     void UpdateCleanupCommand() const {
+        UpdateSelectedCleanupMetric();
+        UpdateStatusBar();
         HMENU menu = GetMenu(hwnd_);
         if (menu == nullptr) {
             return;
@@ -2988,7 +3706,6 @@ private:
         }
         std::deque<CleanupPlan> plans;
         std::size_t target_count{};
-        std::size_t user_confirmed_candidate_count{};
         for (std::size_t group_index = 0U; group_index < result_groups_.size(); ++group_index) {
             const std::vector<bool>& checked = result_file_checked_[group_index];
             const std::size_t checked_count = static_cast<std::size_t>(std::count(checked.begin(), checked.end(), true));
@@ -3006,9 +3723,6 @@ private:
                 }
             }
             target_count += plan.target_indices.size();
-            if (!IsCleanupEligible(*plan.group)) {
-                ++user_confirmed_candidate_count;
-            }
             plans.push_back(std::move(plan));
         }
         if (plans.empty()) {
@@ -3021,10 +3735,7 @@ private:
         }
         std::wstring confirmation =
             L"将把 " + std::to_wstring(target_count) + L" 个勾选路径移至 Windows 回收站。\n\n";
-        if (user_confirmed_candidate_count != 0U) {
-            confirmation += L"其中 " + std::to_wstring(user_confirmed_candidate_count) +
-                            L" 个组尚未完成内容确认；这些项目只会做当前身份/普通文件检查，并作为用户确认候选写入审计。\n\n";
-        }
+        confirmation += L"清理前会按本次扫描选择的验证方式执行相应检查；程序不会自动升级验证级别。\n\n";
         confirmation += L"每组会保留一个未勾选文件。继续吗？";
         if (MessageBoxW(hwnd_, confirmation.c_str(), L"确认批量移至回收站", MB_OKCANCEL | MB_ICONWARNING) != IDOK) {
             return;
@@ -3057,7 +3768,13 @@ private:
         if (cleanup_history_entries_.size() == kMaximumCleanupHistoryEntries) {
             cleanup_history_entries_.erase(cleanup_history_entries_.begin());
         }
-        cleanup_history_entries_.push_back({event.path, event.logical_size, event.result});
+        cleanup_history_entries_.push_back({
+            event.path,
+            event.logical_size,
+            event.result,
+            event.physical_estimate_complete,
+            event.selected_estimated_reclaim_before_bytes,
+            event.selected_estimated_reclaim_after_bytes});
         if (cleanup_results_ != nullptr) {
             cleanup_results_->Append(cleanup_history_entries_.back());
         }
@@ -3084,13 +3801,11 @@ private:
             cleanup_worker_.join();
         }
 
-        const bool contains_user_confirmed_candidates = !IsCleanupEligible(*plan.group);
-        cleanup_has_user_confirmed_candidates_ = false;
         std::vector<CleanupWorkItem> work_items;
         work_items.reserve(plan.target_indices.size());
         selected_reclaimable_bytes_by_volume_.clear();
         for (const std::size_t target_index : plan.target_indices) {
-            const std::optional<RecycleBinCleanupItem> item = IsCleanupEligible(*plan.group)
+            const std::optional<RecycleBinCleanupItem> item = HasContentRevalidation(*plan.group)
                 ? MakeRecycleBinCleanupItem(*plan.group, target_index, plan.retained_index)
                 : MakeUserSelectedRecycleBinCleanupItem(*plan.group, target_index, plan.retained_index);
             if (!item.has_value()) {
@@ -3103,7 +3818,14 @@ private:
                 return;
             }
             const FileMetadata& file = plan.group->files[target_index];
-            work_items.push_back({plan.group->id, file.path, file.size, plan.group->verified_at, *item});
+            work_items.push_back({
+                plan.group->id,
+                file.path,
+                file.size,
+                plan.group->verified_at,
+                plan.group,
+                target_index,
+                *item});
         }
         if (work_items.empty()) {
             selected_reclaimable_bytes_by_volume_.clear();
@@ -3134,7 +3856,6 @@ private:
             selected_total = SaturatingAdd(selected_total, bytes);
         }
         PreparePendingCleanupEvents();
-        cleanup_has_user_confirmed_candidates_ = contains_user_confirmed_candidates;
         cleanup_active_ = true;
         cleanup_session_id_ = L"gui-" + std::to_wstring(GetCurrentProcessId()) + L"-" +
                               std::to_wstring(GetTickCount64());
@@ -3153,7 +3874,24 @@ private:
                 const RecycleBinAuditPathResult audit_path = GetDefaultRecycleBinAuditLogPath();
                 std::size_t completed{};
                 std::uint64_t remaining = selected_total;
+                std::vector<std::size_t> pending_indices;
+                pending_indices.reserve(work_items.size());
+                for (const CleanupWorkItem& work : work_items) {
+                    pending_indices.push_back(work.target_index);
+                }
                 for (CleanupWorkItem& work : work_items) {
+                    const PhysicalSpaceTransition transition = work.group
+                        ? EstimateSelectedReclaimableTransition(*work.group, pending_indices, work.target_index)
+                        : PhysicalSpaceTransition{};
+                    const bool physical_estimate_complete =
+                        transition.before.complete && transition.after.complete;
+                    if (transition.before.complete) {
+                        remaining = transition.before.reclaimable_bytes;
+                    }
+                    const std::uint64_t estimated_before = remaining;
+                    const std::uint64_t estimated_after = transition.after.complete
+                        ? transition.after.reclaimable_bytes
+                        : estimated_before;
                     RecycleBinCleanupResult result{};
                     if (!audit_path.succeeded) {
                         result.status = RecycleBinCleanupStatus::AuditFailure;
@@ -3165,8 +3903,8 @@ private:
                         RecycleBinAuditContext audit_context{};
                         audit_context.session_id = session_id;
                         audit_context.verified_at = work.verified_at;
-                        audit_context.selected_estimated_reclaim_before_bytes = remaining;
-                        audit_context.selected_estimated_reclaim_after_bytes = remaining;
+                        audit_context.selected_estimated_reclaim_before_bytes = estimated_before;
+                        audit_context.selected_estimated_reclaim_after_bytes = estimated_after;
                         result = ExecuteRecycleBinCleanup(
                             work.item,
                             audit_path.path,
@@ -3174,26 +3912,35 @@ private:
                             stop_token);
                     }
                     ++completed;
-                    QueueCleanupEvent({
-                        work.group_id,
-                        work.path,
-                        work.logical_size,
-                        std::move(result),
-                        false,
-                        completed,
-                        work_items.size()});
+                    CleanupEvent event{};
+                    event.group_id = work.group_id;
+                    event.path = work.path;
+                    event.logical_size = work.logical_size;
+                    event.result = std::move(result);
+                    event.completed_count = completed;
+                    event.total_count = work_items.size();
+                    event.physical_estimate_complete = physical_estimate_complete;
+                    event.selected_estimated_reclaim_before_bytes = estimated_before;
+                    event.selected_estimated_reclaim_after_bytes = estimated_after;
+                    const bool recycled = event.result.Recycled();
+                    QueueCleanupEvent(std::move(event));
+                    if (recycled) {
+                        const auto pending_it = std::find(
+                            pending_indices.begin(), pending_indices.end(), work.target_index);
+                        if (pending_it != pending_indices.end()) {
+                            pending_indices.erase(pending_it);
+                        }
+                        remaining = estimated_after;
+                    }
                     if (stop_token.stop_requested()) {
                         break;
                     }
                 }
-                QueueCleanupEvent({
-                    0U,
-                    {},
-                    0U,
-                    {},
-                    true,
-                    completed,
-                    work_items.size()});
+                CleanupEvent completed_event{};
+                completed_event.completed = true;
+                completed_event.completed_count = completed;
+                completed_event.total_count = work_items.size();
+                QueueCleanupEvent(std::move(completed_event));
             });
     }
 
@@ -3274,7 +4021,6 @@ private:
                 L"清理完成：已处理 " + std::to_wstring(event.completed_count) + L" / " +
                 std::to_wstring(event.total_count) + L" 项（列表保留最近 512 项；完整审计在本机 JSONL）。");
             selected_reclaimable_bytes_by_volume_.clear();
-            cleanup_has_user_confirmed_candidates_ = false;
             if (!queued_cleanup_plans_.empty()) {
                 CleanupPlan next = std::move(queued_cleanup_plans_.front());
                 queued_cleanup_plans_.pop_front();
@@ -3342,30 +4088,68 @@ private:
         }
     }
 
+    [[nodiscard]] std::uint64_t LogicalDuplicateBytesForDisplayedGroups() const {
+        std::uint64_t total{};
+        for (const std::shared_ptr<const DuplicateGroup>& group : result_groups_) {
+            if (!group) {
+                continue;
+            }
+            total = SaturatingAdd(
+                total,
+                SaturatingMultiply(group->file_size, static_cast<std::uint64_t>(group->files.size())));
+        }
+        return total;
+    }
+
+    [[nodiscard]] std::size_t LogicalDuplicatePathCountForDisplayedGroups() const {
+        std::size_t total{};
+        for (const std::shared_ptr<const DuplicateGroup>& group : result_groups_) {
+            if (!group || group->files.size() > (std::numeric_limits<std::size_t>::max)() - total) {
+                return (std::numeric_limits<std::size_t>::max)();
+            }
+            total += group->files.size();
+        }
+        return total;
+    }
+
+    [[nodiscard]] SelectedFileSummary SelectedFileTotals() const {
+        SelectedFileSummary summary{};
+        for (std::size_t group_index = 0U; group_index < result_groups_.size(); ++group_index) {
+            if (group_index >= result_file_checked_.size() || !result_groups_[group_index]) {
+                continue;
+            }
+            const std::vector<bool>& checked = result_file_checked_[group_index];
+            const std::vector<FileMetadata>& files = result_groups_[group_index]->files;
+            const std::size_t count = (std::min)(checked.size(), files.size());
+            for (std::size_t file_index = 0U; file_index < count; ++file_index) {
+                if (!checked[file_index]) {
+                    continue;
+                }
+                summary.bytes = SaturatingAdd(summary.bytes, files[file_index].size);
+                if (summary.count != (std::numeric_limits<std::size_t>::max)()) {
+                    ++summary.count;
+                }
+            }
+        }
+        return summary;
+    }
+
     void UpdateSelectedCleanupMetric() const {
-        if (selected_metric_ == nullptr) {
+        if (reclaimable_metric_ == nullptr && selected_metric_ == nullptr) {
             return;
         }
-        if (selected_reclaimable_bytes_by_volume_.empty()) {
-            if (cleanup_active_ && cleanup_has_user_confirmed_candidates_) {
-                SetWindowTextW(
-                    selected_metric_,
-                    L"当前选择预计释放（按卷，实际分配）：用户确认候选未完成内容/物理身份确认，暂不估算");
-                return;
-            }
-            SetWindowTextW(selected_metric_, L"当前选择预计释放（按卷，实际分配）：没有待回收项");
-            return;
+        const SelectedFileSummary summary = SelectedFileTotals();
+        if (reclaimable_metric_ != nullptr) {
+            SetWindowTextW(
+                reclaimable_metric_,
+                (L"预计释放：" + FormatByteCount(summary.bytes)).c_str());
         }
-        std::wstring text = L"当前选择预计释放（按卷，实际分配）：";
-        bool first = true;
-        for (const auto& [volume, bytes] : selected_reclaimable_bytes_by_volume_) {
-            if (!first) {
-                text += L"；";
-            }
-            text += volume + L" " + FormatByteCount(bytes);
-            first = false;
+        if (selected_metric_ != nullptr) {
+            const std::wstring text = summary.count == 0U
+                ? L"当前选择：没有待回收项"
+                : L"当前选择：" + std::to_wstring(summary.count) + L" 个文件";
+            SetWindowTextW(selected_metric_, text.c_str());
         }
-        SetWindowTextW(selected_metric_, text.c_str());
     }
 
     void StopCleanupAndDiscardPendingEvents() {
@@ -3383,7 +4167,6 @@ private:
         }
         queued_cleanup_plans_.clear();
         cleanup_active_ = false;
-        cleanup_has_user_confirmed_candidates_ = false;
     }
 
     void UpdateScopeControls(const bool scan_active = false) {
@@ -3582,6 +4365,8 @@ private:
             scan_diagnostics_->ResetErrors();
         }
         ListView_SetItemCountEx(results_, 0, LVSICF_NOINVALIDATEALL | LVSICF_NOSCROLL);
+        StopPreviewWorker();
+        ClearPreview();
         StopSessionAndDiscardPendingEvents();
         PreparePendingScanEvents();
         session_ = std::make_unique<ScanSession>(
@@ -3744,46 +4529,16 @@ private:
         if (scan_diagnostics_ != nullptr) {
             scan_diagnostics_->UpdateStatistics(displayed_statistics_);
         }
+        const std::uint64_t logical_duplicate_bytes = LogicalDuplicateBytesForDisplayedGroups();
+        const std::size_t logical_duplicate_paths = LogicalDuplicatePathCountForDisplayedGroups();
         SetWindowTextW(
             logical_metric_,
-            (L"逻辑重复数据：" + FormatByteCount(statistics.logical_duplicate_bytes) + L"（" +
-             std::to_wstring(statistics.confirmed_duplicate_groups) + L" 组，" +
-             std::to_wstring(statistics.confirmed_duplicate_files) + L" 个路径）")
+            (L"逻辑重复数据：" + FormatByteCount(logical_duplicate_bytes) + L"（" +
+             std::to_wstring(result_groups_.size()) + L" 组，" +
+             std::to_wstring(logical_duplicate_paths) + L" 个路径）")
                 .c_str());
-        SetWindowTextW(
-            reclaimable_metric_,
-            MaximumReclaimableMetric().c_str());
-        SetWindowTextW(
-            selected_metric_,
-            L"当前选择预计释放（按卷，实际分配）：没有待回收项");
         UpdateSelectedCleanupMetric();
         UpdateStatusBar();
-    }
-
-    [[nodiscard]] std::wstring MaximumReclaimableMetric() const {
-        bool has_confirmed_group{};
-        bool has_incomplete_estimate{};
-        std::uint64_t reclaimable_bytes{};
-        for (const std::shared_ptr<const DuplicateGroup>& group : result_groups_) {
-            if (!group || !IsCleanupEligible(*group)) {
-                continue;
-            }
-            has_confirmed_group = true;
-            const PhysicalSpaceEstimate estimate = EstimateMaximumReclaimableSpace(*group);
-            if (!estimate.complete) {
-                has_incomplete_estimate = true;
-                continue;
-            }
-            reclaimable_bytes = SaturatingAdd(reclaimable_bytes, estimate.reclaimable_bytes);
-        }
-        if (!has_confirmed_group) {
-            return L"最大预计可释放分配空间：待内容确认后提供（不以逻辑大小替代）";
-        }
-        if (has_incomplete_estimate) {
-            return L"最大预计可释放分配空间：部分确认组的物理身份不完整，暂不汇总";
-        }
-        return L"最大预计可释放分配空间：" + FormatByteCount(reclaimable_bytes) +
-               L"（硬链接与实际分配大小已计入，仍为预计值）";
     }
 
     void SetControlsForState(const ScanState state) {
@@ -3837,7 +4592,11 @@ private:
         skipped = SaturatingAdd(skipped, query.skipped_unsupported_volume_count);
         skipped = SaturatingAdd(skipped, query.skipped_invalid_result_count);
 
-        const std::array<std::wstring, 4U> statistic_texts = {{
+        const SelectedFileSummary selected = SelectedFileTotals();
+        const std::array<std::wstring, 7U> statistic_texts = {{
+            L"逻辑重复：" + FormatByteCount(LogicalDuplicateBytesForDisplayedGroups()),
+            L"预计释放：" + FormatByteCount(selected.bytes),
+            L"当前选择：" + std::to_wstring(selected.count) + L" 个",
             L"候选：" + std::to_wstring(query.emitted_candidate_count) + L"（跳过 " +
                 std::to_wstring(skipped) + L"）",
             L"已检查：" + std::to_wstring(displayed_statistics_.candidate_groups_completed) + L" 组",
@@ -3859,7 +4618,7 @@ private:
         const int usable_status_width = (std::max)(0, status_width - size_grip_width);
         const int part_padding = ScaleForDpi(12, dpi);
         const int minimum_message_width = ScaleForDpi(200, dpi);
-        std::array<int, 4U> statistic_widths{};
+        std::array<int, 7U> statistic_widths{};
         int required_width = minimum_message_width;
         for (std::size_t index = 0U; index < statistic_texts.size(); ++index) {
             statistic_widths[index] = MeasureTextWidth(statistic_texts[index]) + part_padding;
@@ -3869,15 +4628,17 @@ private:
         if (usable_status_width < required_width) {
             const int single_part = -1;
             SendMessageW(status_, SB_SETPARTS, 1, reinterpret_cast<LPARAM>(&single_part));
+            const std::wstring compact_status = statistic_texts[0] + L"  " + statistic_texts[1] + L"  " +
+                statistic_texts[2] + L"  |  " + status_text_;
             SendMessageW(
                 status_,
                 SB_SETTEXTW,
                 0,
-                reinterpret_cast<LPARAM>(status_text_.c_str()));
+                reinterpret_cast<LPARAM>(compact_status.c_str()));
             return;
         }
 
-        std::array<int, 5U> part_edges{};
+        std::array<int, 8U> part_edges{};
         int right_edge = usable_status_width - (required_width - minimum_message_width);
         part_edges[0] = right_edge;
         for (std::size_t index = 0U; index < statistic_widths.size(); ++index) {
@@ -3930,6 +4691,20 @@ private:
     HWND verification_combo_{};
     HWND match_file_name_{};
     HWND results_{};
+    HWND preview_pane_{};
+    HWND preview_title_{};
+    HWND preview_thumbnail_{};
+    HWND preview_name_{};
+    HWND preview_type_{};
+    HWND preview_size_{};
+    HWND preview_location_{};
+    HWND preview_created_{};
+    HWND preview_modified_{};
+    HBITMAP preview_bitmap_{};
+    std::jthread preview_worker_{};
+    std::uint64_t preview_generation_{};
+    bool preview_visible_{true};
+    int preview_thumbnail_request_width_{};
     HIMAGELIST result_state_images_{};
     HWND logical_metric_{};
     HWND reclaimable_metric_{};
@@ -3961,7 +4736,6 @@ private:
     bool accept_cleanup_events_{};
     bool cleanup_event_drain_scheduled_{};
     bool cleanup_active_{};
-    bool cleanup_has_user_confirmed_candidates_{};
     std::jthread cleanup_worker_{};
     std::deque<CleanupPlan> queued_cleanup_plans_{};
     std::wstring cleanup_session_id_{};

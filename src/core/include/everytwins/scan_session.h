@@ -97,8 +97,10 @@ struct DuplicateGroup final {
     std::vector<FileMetadata> files{};
     // Confirmed content-verification stages retain the final same-handle
     // identity for each file at the matching index. Metadata-only and sampled
-    // candidate groups intentionally leave this empty: they are not eligible
-    // for cleanup until a later confirmation stage has completed.
+    // candidate groups may leave this empty; they can still be selected for
+    // cleanup when the user explicitly accepts the scan's chosen verification
+    // strength, in which case the cleanup path performs current-identity
+    // checks and records that choice in the audit log.
     std::vector<FileIdentity> verified_identities{};
     // Captured when a group becomes content-confirmed; cleanup audit records
     // retain this verification instant alongside the later preflight result.

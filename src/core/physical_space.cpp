@@ -127,4 +127,19 @@ PhysicalSpaceEstimate EstimateSelectedReclaimableSpace(
     return BuildEstimate(group, &target_indices, false);
 }
 
+PhysicalSpaceTransition EstimateSelectedReclaimableTransition(
+    const DuplicateGroup& group,
+    const std::vector<std::size_t>& pending_indices,
+    const std::size_t removed_index) {
+    PhysicalSpaceTransition result{};
+    result.before = EstimateSelectedReclaimableSpace(group, pending_indices);
+    std::vector<std::size_t> after_indices = pending_indices;
+    const auto iterator = std::find(after_indices.begin(), after_indices.end(), removed_index);
+    if (iterator != after_indices.end()) {
+        after_indices.erase(iterator);
+    }
+    result.after = EstimateSelectedReclaimableSpace(group, after_indices);
+    return result;
+}
+
 } // namespace everytwins

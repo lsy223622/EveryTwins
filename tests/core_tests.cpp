@@ -1036,6 +1036,12 @@ void TestPhysicalSpaceHardLinkAccounting() {
         everytwins::EstimateSelectedReclaimableSpace(group, {2U});
     Require(independent_selection.complete, "independent selection estimate is incomplete");
     Require(independent_selection.reclaimable_bytes == 8192U, "last-link removal was not counted as reclaimable");
+
+    const everytwins::PhysicalSpaceTransition transition =
+        everytwins::EstimateSelectedReclaimableTransition(group, {0U, 1U, 2U}, 2U);
+    Require(transition.before.complete && transition.after.complete, "physical transition estimate is incomplete");
+    Require(transition.before.reclaimable_bytes == 8192U, "physical transition before estimate is incorrect");
+    Require(transition.after.reclaimable_bytes == 0U, "physical transition after estimate kept a removed last link");
 }
 
 void TestScanSessionFixtureLifecycleAndTemporaryCleanup() {
