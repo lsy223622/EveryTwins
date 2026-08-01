@@ -2,6 +2,8 @@
 #include "everytwins/byte_comparator.h"
 #include "everytwins/everything_client.h"
 #include "everytwins/full_hasher.h"
+#include "everytwins/physical_space.h"
+#include "everytwins/recycle_bin_cleanup.h"
 #include "everytwins/sample_hasher.h"
 #include "everytwins/scan_session.h"
 #include "everytwins/size_candidate_group.h"
@@ -18,6 +20,7 @@
 #include <filesystem>
 #include <fstream>
 #include <iostream>
+#include <iterator>
 #include <limits>
 #include <memory>
 #include <mutex>
@@ -308,6 +311,23 @@ void WriteFixtureBytes(
             static_cast<std::streamsize>(bytes.size()));
     }
     Require(static_cast<bool>(stream), "could not write a disposable sample file");
+}
+
+void SetFixtureLastWriteTime(const std::filesystem::path& path, const FILETIME timestamp) {
+    const HANDLE handle = ::CreateFileW(
+        path.c_str(),
+        FILE_WRITE_ATTRIBUTES,
+        FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
+        nullptr,
+        OPEN_EXISTING,
+        FILE_ATTRIBUTE_NORMAL,
+        nullptr);
+    Require(handle != INVALID_HANDLE_VALUE, "could not open a disposable file to restore its timestamp");
+    const BOOL succeeded = ::SetFileTime(handle, nullptr, nullptr, &timestamp);
+    const DWORD error = succeeded == FALSE ? ::GetLastError() : ERROR_SUCCESS;
+    ::CloseHandle(handle);
+    Require(succeeded != FALSE, "could not restore a disposable file timestamp");
+    Require(error == ERROR_SUCCESS, "restoring a disposable file timestamp returned an unexpected error");
 }
 
 everytwins::FileMetadata SnapshotFixtureCandidate(
@@ -859,6 +879,165 @@ void TestByteComparisonAndIdentity() {
         "byte comparison accepted a candidate changed after full hashing");
 }
 
+void TestRecycleBinPreflightAndAudit() {
+    TemporaryFixture fixture;
+    const std::filesystem::path target_path = fixture.root() / L"cleanup-target.bin";
+    const std::filesystem::path retained_path = fixture.root() / L"cleanup-retained.bin";
+    const std::vector<std::uint8_t> bytes = MakeFixtureBytes(128U * 1024U + 19U);
+    WriteFixtureBytes(target_path, bytes);
+    WriteFixtureBytes(retained_path, bytes);
+
+    const everytwins::FileMetadata target = SnapshotFixtureCandidate(target_path, 0U);
+    const everytwins::FileMetadata retained = SnapshotFixtureCandidate(retained_path, 1U);
+    const everytwins::FullHashResult target_hash = everytwins::FullFileHasher().Hash(target);
+    const everytwins::FullHashResult retained_hash = everytwins::FullFileHasher().Hash(retained);
+    Require(target_hash.Succeeded() && retained_hash.Succeeded(), "cleanup fixture could not obtain confirmed identities");
+
+    everytwins::DuplicateGroup full_group{};
+    full_group.file_size = target.size;
+    full_group.full_hash = target_hash.fingerprint;
+    full_group.verification = everytwins::DuplicateVerification::FullBlake3;
+    full_group.files = {target, retained};
+    full_group.verified_identities = {target_hash.final_identity, retained_hash.final_identity};
+    const auto full_item = everytwins::MakeRecycleBinCleanupItem(full_group, 0U, 1U);
+    Require(full_item.has_value(), "could not construct a full-hash cleanup request");
+
+    const everytwins::RecycleBinCleanupResult ready = everytwins::PreflightRecycleBinCleanup(*full_item);
+    Require(ready.ReadyForRecycle(), "full-hash cleanup preflight rejected an unchanged disposable file");
+
+    everytwins::DuplicateGroup metadata_group{};
+    metadata_group.file_size = target.size;
+    metadata_group.verification = everytwins::DuplicateVerification::SameSizeCandidate;
+    metadata_group.files = {target, retained};
+    const auto user_selected_item = everytwins::MakeUserSelectedRecycleBinCleanupItem(metadata_group, 0U, 1U);
+    Require(user_selected_item.has_value() && user_selected_item->user_confirmed_candidate,
+            "could not construct a user-confirmed metadata cleanup request");
+    const everytwins::RecycleBinCleanupResult user_selected_ready =
+        everytwins::PreflightRecycleBinCleanup(*user_selected_item);
+    Require(user_selected_ready.ReadyForRecycle(),
+            "user-confirmed metadata candidate preflight rejected unchanged disposable files");
+    metadata_group.verification = everytwins::DuplicateVerification::SampleHashCandidate;
+    const auto user_selected_sample_item =
+        everytwins::MakeUserSelectedRecycleBinCleanupItem(metadata_group, 0U, 1U);
+    Require(user_selected_sample_item.has_value() && user_selected_sample_item->user_confirmed_candidate,
+            "could not construct a user-confirmed sampled cleanup request");
+    Require(
+        everytwins::PreflightRecycleBinCleanup(*user_selected_sample_item).ReadyForRecycle(),
+        "user-confirmed sampled candidate preflight rejected unchanged disposable files");
+
+    everytwins::RecycleBinAuditRecord audit_record{};
+    audit_record.recorded_at = std::chrono::system_clock::now();
+    audit_record.context.session_id = L"fixture-session";
+    audit_record.context.verified_at = audit_record.recorded_at;
+    audit_record.context.selected_estimated_reclaim_before_bytes = target.size;
+    audit_record.item = *full_item;
+    audit_record.result = ready;
+    std::wstring audit_error;
+    const std::filesystem::path audit_path = fixture.root() / L"audit" / L"recycle-bin.jsonl";
+    Require(
+        everytwins::AppendRecycleBinAuditRecord(audit_path, audit_record, audit_error),
+        "could not write a disposable recycle audit record");
+    std::ifstream audit_stream(audit_path, std::ios::binary);
+    const std::string audit_json{
+        std::istreambuf_iterator<char>(audit_stream),
+        std::istreambuf_iterator<char>()};
+    Require(audit_json.find("EveryTwins.RecycleAudit.v1") != std::string::npos, "recycle audit schema is missing");
+    Require(audit_json.find("ready-for-recycle") != std::string::npos, "recycle audit outcome is missing");
+    Require(audit_json.find("fixture-session") != std::string::npos, "recycle audit session id is missing");
+
+    everytwins::RecycleBinAuditRecord user_selected_audit{};
+    user_selected_audit.recorded_at = std::chrono::system_clock::now();
+    user_selected_audit.context.session_id = L"fixture-user-selected";
+    user_selected_audit.item = *user_selected_item;
+    user_selected_audit.result = user_selected_ready;
+    Require(
+        everytwins::AppendRecycleBinAuditRecord(audit_path, user_selected_audit, audit_error),
+        "could not write a user-confirmed candidate audit record");
+    std::ifstream user_selected_audit_stream(audit_path, std::ios::binary);
+    const std::string user_selected_audit_json{
+        std::istreambuf_iterator<char>(user_selected_audit_stream),
+        std::istreambuf_iterator<char>()};
+    Require(user_selected_audit_json.find("\"userConfirmedCandidate\":true") != std::string::npos,
+            "recycle audit did not mark a user-confirmed candidate");
+
+    std::vector<std::uint8_t> changed = bytes;
+    changed.push_back(0x7fU);
+    WriteFixtureBytes(target_path, changed);
+    const everytwins::RecycleBinCleanupResult stale = everytwins::PreflightRecycleBinCleanup(*full_item);
+    Require(
+        stale.status == everytwins::RecycleBinCleanupStatus::ChangedSinceVerification,
+        "cleanup preflight accepted a file that changed after verification");
+
+    WriteFixtureBytes(target_path, bytes);
+    const everytwins::FileMetadata byte_target = SnapshotFixtureCandidate(target_path, 0U);
+    const everytwins::FullHashResult byte_target_hash = everytwins::FullFileHasher().Hash(byte_target);
+    Require(byte_target_hash.Succeeded(), "could not refresh the disposable byte-comparison target");
+    everytwins::DuplicateGroup byte_group{};
+    byte_group.file_size = byte_target.size;
+    byte_group.verification = everytwins::DuplicateVerification::ByteForByte;
+    byte_group.files = {byte_target, retained};
+    byte_group.verified_identities = {byte_target_hash.final_identity, retained_hash.final_identity};
+    const auto byte_item = everytwins::MakeRecycleBinCleanupItem(byte_group, 0U, 1U);
+    Require(byte_item.has_value(), "could not construct a byte-for-byte cleanup request");
+    Require(
+        everytwins::PreflightRecycleBinCleanup(*byte_item).ReadyForRecycle(),
+        "byte-for-byte cleanup preflight rejected matching disposable files");
+
+    std::vector<std::uint8_t> same_size_changed = bytes;
+    same_size_changed[same_size_changed.size() / 2U] ^= 0x3dU;
+    WriteFixtureBytes(target_path, same_size_changed);
+    SetFixtureLastWriteTime(target_path, byte_target.modified_time);
+    const everytwins::RecycleBinCleanupResult strict_mismatch =
+        everytwins::PreflightRecycleBinCleanup(*byte_item);
+    Require(
+        strict_mismatch.status == everytwins::RecycleBinCleanupStatus::ContentMismatch,
+        "byte-for-byte cleanup preflight accepted a same-identity content mismatch");
+
+    Require(
+        !everytwins::MakeRecycleBinCleanupItem(metadata_group, 0U, 1U).has_value(),
+        "unconfirmed group unexpectedly produced a content-confirmed cleanup request");
+}
+
+void TestPhysicalSpaceHardLinkAccounting() {
+    everytwins::DuplicateGroup group{};
+    group.verification = everytwins::DuplicateVerification::FullBlake3;
+    group.files = {
+        MakeCandidate(4096U, L"C:\\fixture-hard-link-a.bin", 0U),
+        MakeCandidate(4096U, L"C:\\fixture-hard-link-b.bin", 1U),
+        MakeCandidate(4096U, L"C:\\fixture-independent.bin", 2U),
+    };
+    everytwins::FileIdentity hard_link{};
+    hard_link.volume_serial = 0x1001U;
+    hard_link.file_id[0] = 1U;
+    hard_link.link_count = 3U; // One link is deliberately outside this group.
+    hard_link.allocation_size = 4096U;
+    everytwins::FileIdentity independent{};
+    independent.volume_serial = 0x1001U;
+    independent.file_id[0] = 2U;
+    independent.link_count = 1U;
+    independent.allocation_size = 8192U;
+    group.verified_identities = {hard_link, hard_link, independent};
+
+    const everytwins::PhysicalSpaceEstimate maximum = everytwins::EstimateMaximumReclaimableSpace(group);
+    Require(maximum.complete, "physical-space estimate rejected confirmed identities");
+    Require(maximum.distinct_physical_file_count == 2U, "hard links were counted as separate physical files");
+    Require(maximum.allocated_bytes == 12288U, "physical allocation total is incorrect");
+    Require(maximum.reclaimable_bytes == 8192U, "maximum reclaim included a physical file with an external hard link");
+    Require(
+        maximum.reclaimable_bytes_by_volume.at(0x1001U) == 8192U,
+        "maximum reclaim was not attributed to its physical volume");
+
+    const everytwins::PhysicalSpaceEstimate hard_link_selection =
+        everytwins::EstimateSelectedReclaimableSpace(group, {0U, 1U});
+    Require(hard_link_selection.complete, "hard-link selection estimate is incomplete");
+    Require(hard_link_selection.reclaimable_bytes == 0U, "partial hard-link removal was counted as reclaimable");
+
+    const everytwins::PhysicalSpaceEstimate independent_selection =
+        everytwins::EstimateSelectedReclaimableSpace(group, {2U});
+    Require(independent_selection.complete, "independent selection estimate is incomplete");
+    Require(independent_selection.reclaimable_bytes == 8192U, "last-link removal was not counted as reclaimable");
+}
+
 void TestScanSessionFixtureLifecycleAndTemporaryCleanup() {
     TemporaryFixture fixture;
     SessionEventCollector events;
@@ -957,6 +1136,36 @@ void TestScanSessionFixtureFailure() {
         }
     }
     Require(observed_message, "failing fixture session lost the source error message");
+}
+
+void TestScanSessionFileErrorIncludesCandidatePath() {
+    TemporaryFixture fixture;
+    SessionEventCollector events;
+    const std::filesystem::path missing_first = fixture.root() / L"missing-first.bin";
+    const std::filesystem::path missing_second = fixture.root() / L"missing-second.bin";
+    const std::vector<everytwins::FileMetadata> candidates = {
+        MakeCandidate(1024U, missing_first.c_str(), 0U),
+        MakeCandidate(1024U, missing_second.c_str(), 1U),
+    };
+
+    everytwins::ScanOptions options{};
+    options.query.minimum_size_bytes = 0U;
+    options.verification_mode = everytwins::VerificationMode::FullBlake3;
+    options.temporary_storage_base_directory = fixture.root();
+
+    const everytwins::ScanStatistics statistics = RunFixtureSession(options, candidates, events);
+    Require(statistics.sample_failures >= 1U, "missing fixture candidates did not report a verification failure");
+
+    const std::vector<everytwins::ScanEvent> observed = events.Snapshot();
+    bool observed_candidate_path{};
+    for (const everytwins::ScanEvent& event : observed) {
+        if (event.kind == everytwins::ScanEventKind::FileError &&
+            (event.file_path == missing_first || event.file_path == missing_second)) {
+            observed_candidate_path = true;
+            break;
+        }
+    }
+    Require(observed_candidate_path, "file-error event lost its candidate path");
 }
 
 void TestScanSessionFixturePauseAndResume() {
@@ -1128,6 +1337,9 @@ void TestScanSessionFixtureSmallFileVerificationModes() {
         sample_group && sample_group->verification == everytwins::DuplicateVerification::FullBlake3,
         "small sample mode did not reuse its complete BLAKE3 result");
     Require(sample_group->files.size() == 2U, "small sample mode ignored same-file-name filtering");
+    Require(
+        sample_group->verified_identities.size() == sample_group->files.size(),
+        "full-coverage sample group did not retain final file identities");
 
     SessionEventCollector full_events;
     const everytwins::ScanStatistics full_statistics = RunFixtureSession(
@@ -1142,6 +1354,12 @@ void TestScanSessionFixtureSmallFileVerificationModes() {
         full_group && full_group->verification == everytwins::DuplicateVerification::FullBlake3,
         "full mode did not publish a BLAKE3-confirmed group");
     Require(full_group->files.size() == 2U, "full mode emitted the wrong same-name group");
+    Require(
+        full_group->verified_identities.size() == full_group->files.size(),
+        "full BLAKE3 group did not retain final file identities");
+    Require(
+        full_group->verified_at.time_since_epoch().count() != 0,
+        "full BLAKE3 group did not retain its verification time");
 
     SessionEventCollector byte_events;
     const everytwins::ScanStatistics byte_statistics = RunFixtureSession(
@@ -1159,6 +1377,9 @@ void TestScanSessionFixtureSmallFileVerificationModes() {
         byte_group && byte_group->verification == everytwins::DuplicateVerification::ByteForByte,
         "strict mode did not publish a byte-confirmed group");
     Require(byte_group->files.size() == 2U, "strict mode emitted the wrong same-name group");
+    Require(
+        byte_group->verified_identities.size() == byte_group->files.size(),
+        "byte-for-byte group did not retain final file identities");
 }
 
 void TestScanSessionFixtureLargeFileVerificationPipelines() {
@@ -1223,7 +1444,7 @@ int main() {
         const char* name;
         void (*run)();
     };
-    constexpr std::array<TestCase, 21U> tests = {{
+    constexpr std::array<TestCase, 24U> tests = {{
         {"descending grouping", &TestDescendingGrouping},
         {"ascending grouping", &TestAscendingGrouping},
         {"input order violation", &TestInputOrderViolation},
@@ -1239,8 +1460,11 @@ int main() {
         {"full BLAKE3 vectors and identity", &TestFullBlake3VectorsAndIdentity},
         {"full hash cancellation and stale candidate", &TestFullHashCancellationAndStaleCandidate},
         {"byte comparison and identity", &TestByteComparisonAndIdentity},
+        {"recycle-bin preflight and audit", &TestRecycleBinPreflightAndAudit},
+        {"physical space hard-link accounting", &TestPhysicalSpaceHardLinkAccounting},
         {"scan session fixture lifecycle and cleanup", &TestScanSessionFixtureLifecycleAndTemporaryCleanup},
         {"scan session fixture failure", &TestScanSessionFixtureFailure},
+        {"scan session file errors retain candidate paths", &TestScanSessionFileErrorIncludesCandidatePath},
         {"scan session fixture pause and resume", &TestScanSessionFixturePauseAndResume},
         {"scan session fixture cancellation", &TestScanSessionFixtureCancellation},
         {"scan session small-file verification modes", &TestScanSessionFixtureSmallFileVerificationModes},

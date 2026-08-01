@@ -95,6 +95,14 @@ struct DuplicateGroup final {
     FullHashValue full_hash{};
     DuplicateVerification verification{DuplicateVerification::FullBlake3};
     std::vector<FileMetadata> files{};
+    // Confirmed content-verification stages retain the final same-handle
+    // identity for each file at the matching index. Metadata-only and sampled
+    // candidate groups intentionally leave this empty: they are not eligible
+    // for cleanup until a later confirmation stage has completed.
+    std::vector<FileIdentity> verified_identities{};
+    // Captured when a group becomes content-confirmed; cleanup audit records
+    // retain this verification instant alongside the later preflight result.
+    std::chrono::system_clock::time_point verified_at{};
 };
 
 enum class ScanEventKind {
@@ -111,6 +119,9 @@ struct ScanEvent final {
     ScanState state{ScanState::Created};
     ScanStatistics statistics{};
     std::shared_ptr<const DuplicateGroup> duplicate_group{};
+    // FileError events retain the candidate path so a UI can report a
+    // recoverable per-file failure without conflating it with session errors.
+    std::filesystem::path file_path{};
     std::wstring message{};
 };
 
@@ -156,7 +167,8 @@ private:
     void Publish(
         ScanEventKind kind,
         std::wstring message = {},
-        std::shared_ptr<const DuplicateGroup> duplicate_group = {});
+        std::shared_ptr<const DuplicateGroup> duplicate_group = {},
+        std::filesystem::path file_path = {});
     void PublishProgressIfDue(bool force = false);
     void UpdateStatistics(const std::function<void(ScanStatistics&)>& update);
     void Fail(std::wstring message);

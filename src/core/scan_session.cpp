@@ -28,6 +28,11 @@ struct VerifiedCandidate final {
     FileIdentity full_identity{};
 };
 
+struct DirectByteBucket final {
+    std::vector<FileMetadata> files{};
+    std::vector<FileIdentity> verified_identities{};
+};
+
 std::uint64_t SaturatingAdd(const std::uint64_t left, const std::uint64_t right) {
     const std::uint64_t maximum = (std::numeric_limits<std::uint64_t>::max)();
     return right > maximum - left ? maximum : left + right;
@@ -319,6 +324,7 @@ bool ScanSession::ProcessSizeGroup(
     };
     const auto publish_group = [this, &group](
                                    std::vector<FileMetadata> files,
+                                   std::vector<FileIdentity> verified_identities,
                                    const DuplicateVerification verification,
                                    const FullHashValue& full_hash,
                                    const bool confirmed) {
@@ -328,7 +334,11 @@ bool ScanSession::ProcessSizeGroup(
         duplicate_group->full_hash = full_hash;
         duplicate_group->verification = verification;
         duplicate_group->files = std::move(files);
+        if (verified_identities.size() == duplicate_group->files.size()) {
+            duplicate_group->verified_identities = std::move(verified_identities);
+        }
         if (confirmed) {
+            duplicate_group->verified_at = std::chrono::system_clock::now();
             const std::uint64_t file_count = static_cast<std::uint64_t>(duplicate_group->files.size());
             UpdateStatistics([&](ScanStatistics& statistics) {
                 ++statistics.confirmed_duplicate_groups;
@@ -367,7 +377,7 @@ bool ScanSession::ProcessSizeGroup(
                 ++statistics.metadata_candidate_groups;
                 statistics.metadata_candidate_files = SaturatingAdd(statistics.metadata_candidate_files, count);
             });
-            publish_group(std::move(candidates), DuplicateVerification::SameSizeCandidate, {}, false);
+            publish_group(std::move(candidates), {}, DuplicateVerification::SameSizeCandidate, {}, false);
         }
         mark_group_completed();
         return true;
@@ -407,7 +417,7 @@ bool ScanSession::ProcessSizeGroup(
                 UpdateStatistics([](ScanStatistics& statistics) {
                     ++statistics.sample_failures;
                 });
-                Publish(ScanEventKind::FileError, DescribeSampleFailure(sample));
+                Publish(ScanEventKind::FileError, DescribeSampleFailure(sample), {}, candidate.path);
                 return true;
             }
             UpdateStatistics([&](ScanStatistics& statistics) {
@@ -434,12 +444,12 @@ bool ScanSession::ProcessSizeGroup(
             if (direct_candidates.size() < 2U) {
                 continue;
             }
-            std::vector<std::vector<FileMetadata>> byte_equal_buckets;
+            std::vector<DirectByteBucket> byte_equal_buckets;
             for (const FileMetadata& candidate : direct_candidates) {
                 bool candidate_failed{};
                 bool candidate_matched{};
                 for (auto& byte_equal_candidates : byte_equal_buckets) {
-                    const FileMetadata& representative = byte_equal_candidates.front();
+                    const FileMetadata& representative = byte_equal_candidates.files.front();
                     if (!WaitForWorkerPermission(stop_token)) {
                         return false;
                     }
@@ -476,31 +486,41 @@ bool ScanSession::ProcessSizeGroup(
                         UpdateStatistics([](ScanStatistics& statistics) {
                             ++statistics.byte_comparison_failures;
                         });
-                        Publish(ScanEventKind::FileError, DescribeByteComparisonFailure(comparison));
+                        Publish(ScanEventKind::FileError, DescribeByteComparisonFailure(comparison), {}, candidate.path);
                         candidate_failed = true;
                         break;
                     }
                     if (comparison.contents_equal) {
-                        byte_equal_candidates.push_back(candidate);
+                        if (byte_equal_candidates.verified_identities.empty()) {
+                            byte_equal_candidates.verified_identities.push_back(
+                                comparison.first_final_identity);
+                        } else {
+                            byte_equal_candidates.verified_identities.front() =
+                                comparison.first_final_identity;
+                        }
+                        byte_equal_candidates.files.push_back(candidate);
+                        byte_equal_candidates.verified_identities.push_back(
+                            comparison.second_final_identity);
                         candidate_matched = true;
                         break;
                     }
                 }
                 if (!candidate_failed && !candidate_matched) {
-                    byte_equal_buckets.push_back({candidate});
+                    byte_equal_buckets.push_back({{candidate}, {}});
                 }
             }
             for (auto& byte_equal_candidates : byte_equal_buckets) {
-                if (byte_equal_candidates.size() < 2U) {
+                if (byte_equal_candidates.files.size() < 2U) {
                     UpdateStatistics([&](ScanStatistics& statistics) {
                         statistics.byte_comparison_rejected_candidates = SaturatingAdd(
                             statistics.byte_comparison_rejected_candidates,
-                            static_cast<std::uint64_t>(byte_equal_candidates.size()));
+                            static_cast<std::uint64_t>(byte_equal_candidates.files.size()));
                     });
                     continue;
                 }
                 publish_group(
-                    std::move(byte_equal_candidates),
+                    std::move(byte_equal_candidates.files),
+                    std::move(byte_equal_candidates.verified_identities),
                     DuplicateVerification::ByteForByte,
                     {},
                     true);
@@ -528,9 +548,12 @@ bool ScanSession::ProcessSizeGroup(
         });
         if (options_.verification_mode == VerificationMode::SampleHashOnly) {
             std::vector<FileMetadata> files;
+            std::vector<FileIdentity> verified_identities;
             files.reserve(sample_candidates.size());
+            verified_identities.reserve(sample_candidates.size());
             for (const SampleCandidate& candidate : sample_candidates) {
                 files.push_back(candidate.metadata);
+                verified_identities.push_back(candidate.full_identity);
             }
             const bool all_full_coverage = std::all_of(
                 sample_candidates.begin(),
@@ -544,6 +567,7 @@ bool ScanSession::ProcessSizeGroup(
             }
             publish_group(
                 std::move(files),
+                all_full_coverage ? std::move(verified_identities) : std::vector<FileIdentity>{},
                 all_full_coverage ? DuplicateVerification::FullBlake3
                                   : DuplicateVerification::SampleHashCandidate,
                 full_hash,
@@ -596,7 +620,11 @@ bool ScanSession::ProcessSizeGroup(
                         UpdateStatistics([](ScanStatistics& statistics) {
                             ++statistics.byte_comparison_failures;
                         });
-                        Publish(ScanEventKind::FileError, DescribeByteComparisonFailure(comparison));
+                        Publish(
+                            ScanEventKind::FileError,
+                            DescribeByteComparisonFailure(comparison),
+                            {},
+                            candidate.metadata.path);
                         candidate_failed = true;
                         break;
                     }
@@ -620,11 +648,19 @@ bool ScanSession::ProcessSizeGroup(
                     continue;
                 }
                 std::vector<FileMetadata> files;
+                std::vector<FileIdentity> verified_identities;
                 files.reserve(byte_equal_candidates.size());
+                verified_identities.reserve(byte_equal_candidates.size());
                 for (const SampleCandidate& candidate : byte_equal_candidates) {
                     files.push_back(candidate.metadata);
+                    verified_identities.push_back(candidate.full_identity);
                 }
-                publish_group(std::move(files), DuplicateVerification::ByteForByte, {}, true);
+                publish_group(
+                    std::move(files),
+                    std::move(verified_identities),
+                    DuplicateVerification::ByteForByte,
+                    {},
+                    true);
             }
             continue;
         }
@@ -670,7 +706,11 @@ bool ScanSession::ProcessSizeGroup(
                     UpdateStatistics([](ScanStatistics& statistics) {
                         ++statistics.full_hash_failures;
                     });
-                    Publish(ScanEventKind::FileError, DescribeFullHashFailure(full_hash));
+                    Publish(
+                        ScanEventKind::FileError,
+                        DescribeFullHashFailure(full_hash),
+                        {},
+                        candidate.metadata.path);
                     continue;
                 }
                 full_fingerprint = full_hash.fingerprint;
@@ -702,12 +742,16 @@ bool ScanSession::ProcessSizeGroup(
 
             if (options_.verification_mode == VerificationMode::FullBlake3) {
                 std::vector<FileMetadata> files;
+                std::vector<FileIdentity> verified_identities;
                 files.reserve(verified_candidates.size());
+                verified_identities.reserve(verified_candidates.size());
                 for (const VerifiedCandidate& candidate : verified_candidates) {
                     files.push_back(candidate.metadata);
+                    verified_identities.push_back(candidate.full_identity);
                 }
                 publish_group(
                     std::move(files),
+                    std::move(verified_identities),
                     DuplicateVerification::FullBlake3,
                     verified_candidates.front().fingerprint,
                     true);
@@ -758,7 +802,11 @@ bool ScanSession::ProcessSizeGroup(
                         UpdateStatistics([](ScanStatistics& statistics) {
                             ++statistics.byte_comparison_failures;
                         });
-                        Publish(ScanEventKind::FileError, DescribeByteComparisonFailure(comparison));
+                        Publish(
+                            ScanEventKind::FileError,
+                            DescribeByteComparisonFailure(comparison),
+                            {},
+                            candidate.metadata.path);
                         candidate_failed = true;
                         break;
                     }
@@ -783,12 +831,16 @@ bool ScanSession::ProcessSizeGroup(
                     continue;
                 }
                 std::vector<FileMetadata> files;
+                std::vector<FileIdentity> verified_identities;
                 files.reserve(byte_equal_candidates.size());
+                verified_identities.reserve(byte_equal_candidates.size());
                 for (const VerifiedCandidate& candidate : byte_equal_candidates) {
                     files.push_back(candidate.metadata);
+                    verified_identities.push_back(candidate.full_identity);
                 }
                 publish_group(
                     std::move(files),
+                    std::move(verified_identities),
                     DuplicateVerification::ByteForByte,
                     byte_equal_candidates.front().fingerprint,
                     true);
@@ -845,7 +897,8 @@ void ScanSession::SetState(const ScanState state, std::wstring message) {
 void ScanSession::Publish(
     const ScanEventKind kind,
     std::wstring message,
-    std::shared_ptr<const DuplicateGroup> duplicate_group) {
+    std::shared_ptr<const DuplicateGroup> duplicate_group,
+    std::filesystem::path file_path) {
     ScanEventSink sink;
     ScanEvent event{};
     {
@@ -855,6 +908,7 @@ void ScanSession::Publish(
         event.state = state_;
         event.statistics = statistics_;
         event.duplicate_group = std::move(duplicate_group);
+        event.file_path = std::move(file_path);
         event.message = std::move(message);
     }
     if (sink) {

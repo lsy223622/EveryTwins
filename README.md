@@ -51,14 +51,34 @@ prototype that:
   reports candidate/skip counts, checked groups, verification-stage counts, and
   confirmed groups without consuming an additional UI row; it falls back to a
   single status pane when the window is too narrow.
+* implements Milestone 6 cleanup selection in the native GUI and
+  `recycle_bin_cleanup` in the core library. Result groups can be expanded to
+  their individual files and both levels have checkboxes. Checking a group
+  selects all but the deterministic retained path (the lexicographically first
+  path); individual paths can also be checked, but each group must keep one
+  unchecked path. Complete-BLAKE3 and byte-for-byte groups revalidate every
+  target and retained peer by file identity immediately before cleanup, then
+  respectively re-hash or compare the target again. Metadata-only and sampled
+  candidates are also selectable after an explicit warning: they are checked
+  only as current ordinary files, make no content-equality claim, and their
+  UTF-8 JSONL audit record is marked `userConfirmedCandidate:true`. The Shell
+  operation explicitly uses `FOFX_RECYCLEONDELETE`; checked paths are processed
+  group-by-group by a bounded background worker, listed in the status bar and
+  native **清理记录…** window, and removed from the virtual list only after a
+  successful recycle. The window thread never performs hashing, byte
+  comparison, Shell work, or audit I/O. This repository has not exercised the
+  Shell API against a Recycle Bin.
 
-It does **not** delete files, enumerate the filesystem, calculate hard-link-aware
-physical reclaimable space, or provide a hash cache. The CLI does not expose
-strict byte comparison; the GUI offers it as an explicit verification mode. The
-GUI deliberately labels the two physical-space metrics as unavailable until
-their hard-link and deletion prerequisites exist; it does not substitute logical
-file size for them. Use `--metadata-only` for a metadata-only Everything smoke
-test.
+It does **not** enumerate the filesystem or provide a hash cache. User-initiated
+GUI cleanup is limited to the Windows Recycle Bin and never falls back to
+permanent deletion. Content-confirmed selections receive identity and content
+revalidation; metadata/sample selections require explicit user confirmation and
+receive only the ordinary-file identity check described above. The CLI
+does not expose strict byte comparison; the GUI offers it as an explicit
+verification mode. Confirmed groups use File ID, hard-link count, and allocated
+size to calculate physical estimates; an incomplete identity leaves the metric
+unavailable rather than substituting logical file size. Use `--metadata-only`
+for a metadata-only Everything smoke test.
 
 The GUI is a Win32 native UI inspired by Everything. WPF and WinUI are not part
 of the product direction.
@@ -96,6 +116,12 @@ The custom-range summary remains an enabled, read-only native combo field so
 its text stays readable in the active Windows theme. GUI scan events are held
 in a bounded queue and drained in small batches: confirmed groups therefore
 appear during scanning without allowing a fast worker to starve window input.
+
+**扫描统计…** opens a non-modal native view of the current scan counters:
+Everything candidates and skip reasons, group progress, sampling, full BLAKE3,
+byte-comparison, and confirmation totals. It updates as the UI consumes scan
+events, retains the most recent 256 recoverable errors with their candidate
+paths, and resets its error list when a new scan begins.
 
 ## Prerequisites
 

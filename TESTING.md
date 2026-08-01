@@ -48,12 +48,19 @@ cancelled, and stale-identity cases).
 `ScanSession` automated tests inject a candidate enumerator rather than connect
 to a live Everything instance. They cover progressive event delivery, normal
 completion and temporary-spool cleanup, source failure, pause/resume, and
-cancellation. Disposable-file fixtures also cover same-file-name partitioning
-and all four verification modes: small files reuse complete first-stage BLAKE3
-coverage (or compare directly in strict mode), while files just above the
-current storage-class threshold prove the sample-to-full-BLAKE3 and
-sample-to-byte-comparison pipelines. No automated fixture enumerates a
-personal Everything index.
+cancellation. Recoverable file-error events preserve the failed candidate path
+for the GUI diagnostics view. Disposable-file fixtures also cover
+same-file-name partitioning and all four verification modes: small files reuse
+complete first-stage BLAKE3 coverage (or compare directly in strict mode),
+while files just above the current storage-class threshold prove the
+sample-to-full-BLAKE3 and sample-to-byte-comparison pipelines. No automated
+fixture enumerates a personal Everything index. The suite also constructs
+complete-BLAKE3 cleanup requests from disposable files, proves that a changed
+file is rejected by deletion preflight, and verifies JSONL audit serialization.
+It separately proves that explicitly user-selected metadata and sampled
+candidates can pass only the ordinary-file preflight and that the former is serialized with
+`userConfirmedCandidate:true`; this is not a content-equality assertion. It
+does not call the Windows Shell recycle operation.
 
 ## Requires an explicit request
 

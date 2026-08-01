@@ -71,6 +71,8 @@ add_library(everytwins_core STATIC
     src/core/everything_client.cpp
     src/core/candidate_scope.cpp
     src/core/full_hasher.cpp
+    src/core/physical_space.cpp
+    src/core/recycle_bin_cleanup.cpp
     src/core/sample_hasher.cpp
     src/core/scan_session.cpp
     src/core/storage_class.cpp
@@ -93,7 +95,7 @@ target_compile_definitions(everytwins_core PUBLIC
     NOMINMAX
 )
 
-target_link_libraries(everytwins_core PUBLIC everytwins_blake3 user32 shell32)
+target_link_libraries(everytwins_core PUBLIC everytwins_blake3 user32 shell32 ole32)
 
 if(MSVC)
     # SDK3 is vendored upstream C code. Keep its diagnostics separate so that

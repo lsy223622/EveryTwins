@@ -46,13 +46,16 @@ FileIdentityReadStatus ReadFileIdentity(
         return FileIdentityReadStatus::Failed;
     }
 
-    if (standard_info.EndOfFile.QuadPart < 0 || basic_info.LastWriteTime.QuadPart < 0) {
+    if (standard_info.EndOfFile.QuadPart < 0 || standard_info.AllocationSize.QuadPart < 0 ||
+        standard_info.NumberOfLinks == 0U || basic_info.LastWriteTime.QuadPart < 0) {
         error_code = ERROR_INVALID_DATA;
         return FileIdentityReadStatus::Failed;
     }
 
     identity = {};
     identity.size = static_cast<std::uint64_t>(standard_info.EndOfFile.QuadPart);
+    identity.allocation_size = static_cast<std::uint64_t>(standard_info.AllocationSize.QuadPart);
+    identity.link_count = standard_info.NumberOfLinks;
     const ULARGE_INTEGER modified_time = {
         static_cast<DWORD>(basic_info.LastWriteTime.LowPart),
         static_cast<DWORD>(basic_info.LastWriteTime.HighPart),
@@ -73,6 +76,10 @@ bool FileIdentity::IsSameFileVersion(const FileIdentity& other) const noexcept {
            modified_time.dwHighDateTime == other.modified_time.dwHighDateTime &&
            volume_serial == other.volume_serial &&
            file_id == other.file_id;
+}
+
+bool FileIdentity::IsSamePhysicalFile(const FileIdentity& other) const noexcept {
+    return volume_serial == other.volume_serial && file_id == other.file_id;
 }
 
 } // namespace everytwins
