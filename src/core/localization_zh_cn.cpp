@@ -45,21 +45,6 @@ namespace {
     X(GuiDiagnosticsConfirmedTemplate, L"确认：{0} 组 / {1} 个文件；重复数据 {2}") \
     X(GuiSessionErrorTemplate, L"会话：{0}") \
     X(GuiPathErrorTemplate, L"{0} — {1}") \
-    X(GuiCleanupSelectionTitle, L"清理重复文件") \
-    X(GuiCleanupSelectionInstruction, L"勾选要移至回收站的文件；至少保留一个未勾选文件。每项在移动前按当前验证方式检查。") \
-    X(GuiMoveToRecycleBin, L"移至回收站…") \
-    X(GuiColumnMoveToRecycleBin, L"勾选后移至回收站") \
-    X(GuiVerificationInfoUnavailable, L"无法读取确认信息。") \
-    X(GuiVerificationMetadataInfo, L"确认方式：仅元数据；移动前按本次选择执行文件检查。") \
-    X(GuiVerificationSampleInfo, L"确认方式：采样哈希；移动前按本次选择执行文件检查。") \
-    X(GuiVerificationFullInfo, L"确认方式：完整哈希；移动前将重新计算目标文件的完整哈希。") \
-    X(GuiVerificationByteInfo, L"确认方式：全字节比对；移动前将重新执行目标文件与保留文件的全字节比对。") \
-    X(GuiVerificationScanInfo, L"确认方式：按本次扫描选择执行。") \
-    X(GuiCleanupGroupNoPath, L"该结果组不具备清理所需的路径信息。") \
-    X(GuiCleanupNoSelection, L"请勾选至少一个要移至回收站的文件，并保留至少一个未勾选文件。") \
-    X(GuiCleanupRequestBuildFailed, L"无法为该选择建立安全的回收站清理请求。") \
-    X(GuiCleanupConfirmationTemplate, L"将把 {0} 个勾选文件移至回收站。\n\n清理前会按本次扫描选择的验证方式执行相应检查。\n\n不满足回收站语义的项目都会保留。\n\n继续吗？") \
-    X(GuiCleanupConfirmationTitle, L"确认移至回收站") \
     X(GuiCleanupStatusMoved, L"已移至回收站") \
     X(GuiCleanupStatusReady, L"可移至回收站") \
     X(GuiCleanupStatusInvalidRequest, L"无效清理请求") \
@@ -113,9 +98,6 @@ namespace {
     X(GuiPreviewCreatedPrefix, L"创建日期：") \
     X(GuiPreviewModifiedPrefix, L"修改日期：") \
     X(GuiPreviewFileType, L"文件") \
-    X(GuiLogicalMetricInitial, L"重复数据：0 B") \
-    X(GuiReclaimableMetricInitial, L"预计释放：0 B") \
-    X(GuiSelectedMetricNone, L"当前选择：没有待回收项") \
     X(GuiReady, L"就绪") \
     X(GuiMenuStart, L"开始扫描") \
     X(GuiMenuPause, L"暂停") \
@@ -159,8 +141,6 @@ namespace {
     X(GuiCleanupItemIncomplete, L"未完成回收站移动。") \
     X(GuiCleanupItemFailedTemplate, L"未移动（{0} / {1}）：{2} — {3}") \
     X(GuiCleanupRunningUpdateTemplate, L"正在清理：已处理 {0} / {1} 项（列表保留最近 512 项；完整审计在本机 JSONL）。") \
-    X(GuiReclaimableMetricTemplate, L"预计释放：{0}") \
-    X(GuiSelectedMetricCountTemplate, L"当前选择：{0} 个文件") \
     X(GuiScopeCustomSummaryTemplate, L"包含 {0} 个目录；排除 {1} 个目录") \
     X(GuiRangeEditorCreateFailed, L"无法创建范围编辑窗口。") \
     X(GuiDiagnosticsCreateFailed, L"无法创建扫描统计窗口。") \
@@ -179,7 +159,6 @@ namespace {
     X(GuiScanCompleted, L"扫描完成") \
     X(GuiScanStopped, L"扫描已停止") \
     X(GuiScanFailed, L"扫描失败") \
-    X(GuiLogicalMetricTemplate, L"重复数据：{0}（{1} 组，{2} 个文件）") \
     X(GuiMenuResume, L"继续") \
     X(GuiCompactScanning, L"扫描中…") \
     X(GuiStatusValidatingPrefix, L"正在验证：") \
@@ -193,7 +172,6 @@ namespace {
     X(GuiStatusCompactTemplate, L"{0}  |  {1}  {2}  {3}  {4}") \
     X(GuiCleanupHistoryInitial, L"本会话尚未执行回收站清理。") \
     X(GuiMainWindowCreateFailed, L"无法创建 EveryTwins 主窗口。") \
-    X(GuiVolumeTemplate, L"卷 {0}") \
     X(CoreWin32AccessDeniedTemplate, L"访问被拒绝，{0}。Win32 错误 {1}。") \
     X(CoreWin32UnavailableTemplate, L"文件不可用，{0}。Win32 错误 {1}。") \
     X(CoreWin32IoTemplate, L"I/O 失败，{0}。Win32 错误 {1}。") \

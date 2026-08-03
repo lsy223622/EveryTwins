@@ -11,6 +11,7 @@
 #include <cwctype>
 #include <limits>
 #include <map>
+#include <optional>
 #include <utility>
 
 namespace everytwins {
@@ -387,6 +388,63 @@ bool ScanSession::ProcessSizeGroup(
     SampleHasher sample_hasher;
     FullFileHasher full_hasher;
     ByteComparator byte_comparator;
+    const auto compare_candidates = [this, &byte_comparator, stop_token](
+                                        const FileMetadata& first,
+                                        const FileIdentity* first_identity,
+                                        const FileMetadata& second,
+                                        const FileIdentity* second_identity)
+        -> std::optional<ByteComparisonResult> {
+        if (!WaitForWorkerPermission(stop_token)) {
+            return std::nullopt;
+        }
+        UpdateStatistics([&](ScanStatistics& statistics) {
+            statistics.current_path = second.path;
+            statistics.current_file_bytes_read = 0U;
+            statistics.current_file_total_bytes = second.size;
+            ++statistics.byte_comparison_attempts;
+        });
+        const auto report_progress = [this, stop_token](
+                                         const std::uint64_t bytes_compared,
+                                         const std::uint64_t total_bytes) {
+            if (!WaitForWorkerPermission(stop_token)) {
+                return false;
+            }
+            UpdateStatistics([&](ScanStatistics& statistics) {
+                statistics.current_file_bytes_read = bytes_compared;
+                statistics.current_file_total_bytes = total_bytes;
+            });
+            PublishProgressIfDue();
+            return !stop_token.stop_requested();
+        };
+        ByteComparisonResult comparison = first_identity != nullptr && second_identity != nullptr
+            ? byte_comparator.Compare(
+                  first,
+                  *first_identity,
+                  second,
+                  *second_identity,
+                  stop_token,
+                  report_progress)
+            : byte_comparator.Compare(first, second, stop_token, report_progress);
+        if (stop_token.stop_requested()) {
+            return std::nullopt;
+        }
+        UpdateStatistics([&](ScanStatistics& statistics) {
+            statistics.byte_comparison_bytes = SaturatingAdd(
+                statistics.byte_comparison_bytes,
+                comparison.bytes_compared);
+        });
+        if (!comparison.Succeeded()) {
+            UpdateStatistics([](ScanStatistics& statistics) {
+                ++statistics.byte_comparison_failures;
+            });
+            Publish(
+                ScanEventKind::FileError,
+                DescribeByteComparisonFailure(comparison),
+                {},
+                second.path);
+        }
+        return comparison;
+    };
     std::map<std::wstring, std::vector<FileMetadata>> direct_byte_buckets;
     std::map<std::wstring, std::vector<SampleCandidate>> sample_buckets;
     const bool samples_read = group.ForEachFile(
@@ -451,57 +509,29 @@ bool ScanSession::ProcessSizeGroup(
                 bool candidate_matched{};
                 for (auto& byte_equal_candidates : byte_equal_buckets) {
                     const FileMetadata& representative = byte_equal_candidates.files.front();
-                    if (!WaitForWorkerPermission(stop_token)) {
-                        return false;
-                    }
-                    UpdateStatistics([&](ScanStatistics& statistics) {
-                        statistics.current_path = candidate.path;
-                        statistics.current_file_bytes_read = 0U;
-                        statistics.current_file_total_bytes = candidate.size;
-                        ++statistics.byte_comparison_attempts;
-                    });
-                    const ByteComparisonResult comparison = byte_comparator.Compare(
+                    const std::optional<ByteComparisonResult> comparison = compare_candidates(
                         representative,
+                        nullptr,
                         candidate,
-                        stop_token,
-                        [&](const std::uint64_t bytes_compared, const std::uint64_t total_bytes) {
-                            if (!WaitForWorkerPermission(stop_token)) {
-                                return false;
-                            }
-                            UpdateStatistics([&](ScanStatistics& statistics) {
-                                statistics.current_file_bytes_read = bytes_compared;
-                                statistics.current_file_total_bytes = total_bytes;
-                            });
-                            PublishProgressIfDue();
-                            return !stop_token.stop_requested();
-                        });
-                    if (stop_token.stop_requested()) {
+                        nullptr);
+                    if (!comparison.has_value()) {
                         return false;
                     }
-                    UpdateStatistics([&](ScanStatistics& statistics) {
-                        statistics.byte_comparison_bytes = SaturatingAdd(
-                            statistics.byte_comparison_bytes,
-                            comparison.bytes_compared);
-                    });
-                    if (!comparison.Succeeded()) {
-                        UpdateStatistics([](ScanStatistics& statistics) {
-                            ++statistics.byte_comparison_failures;
-                        });
-                        Publish(ScanEventKind::FileError, DescribeByteComparisonFailure(comparison), {}, candidate.path);
+                    if (!comparison->Succeeded()) {
                         candidate_failed = true;
                         break;
                     }
-                    if (comparison.contents_equal) {
+                    if (comparison->contents_equal) {
                         if (byte_equal_candidates.verified_identities.empty()) {
                             byte_equal_candidates.verified_identities.push_back(
-                                comparison.first_final_identity);
+                                comparison->first_final_identity);
                         } else {
                             byte_equal_candidates.verified_identities.front() =
-                                comparison.first_final_identity;
+                                comparison->first_final_identity;
                         }
                         byte_equal_candidates.files.push_back(candidate);
                         byte_equal_candidates.verified_identities.push_back(
-                            comparison.second_final_identity);
+                            comparison->second_final_identity);
                         candidate_matched = true;
                         break;
                     }
@@ -583,53 +613,19 @@ bool ScanSession::ProcessSizeGroup(
                 bool candidate_matched{};
                 for (auto& byte_equal_candidates : byte_equal_buckets) {
                     const SampleCandidate& representative = byte_equal_candidates.front();
-                    if (!WaitForWorkerPermission(stop_token)) {
-                        return false;
-                    }
-                    UpdateStatistics([&](ScanStatistics& statistics) {
-                        statistics.current_path = candidate.metadata.path;
-                        statistics.current_file_bytes_read = 0U;
-                        statistics.current_file_total_bytes = candidate.metadata.size;
-                        ++statistics.byte_comparison_attempts;
-                    });
-                    const ByteComparisonResult comparison = byte_comparator.Compare(
+                    const std::optional<ByteComparisonResult> comparison = compare_candidates(
                         representative.metadata,
-                        representative.full_identity,
+                        &representative.full_identity,
                         candidate.metadata,
-                        candidate.full_identity,
-                        stop_token,
-                        [&](const std::uint64_t bytes_compared, const std::uint64_t total_bytes) {
-                            if (!WaitForWorkerPermission(stop_token)) {
-                                return false;
-                            }
-                            UpdateStatistics([&](ScanStatistics& statistics) {
-                                statistics.current_file_bytes_read = bytes_compared;
-                                statistics.current_file_total_bytes = total_bytes;
-                            });
-                            PublishProgressIfDue();
-                            return !stop_token.stop_requested();
-                        });
-                    if (stop_token.stop_requested()) {
+                        &candidate.full_identity);
+                    if (!comparison.has_value()) {
                         return false;
                     }
-                    UpdateStatistics([&](ScanStatistics& statistics) {
-                        statistics.byte_comparison_bytes = SaturatingAdd(
-                            statistics.byte_comparison_bytes,
-                            comparison.bytes_compared);
-                    });
-                    if (!comparison.Succeeded()) {
-                        UpdateStatistics([](ScanStatistics& statistics) {
-                            ++statistics.byte_comparison_failures;
-                        });
-                        Publish(
-                            ScanEventKind::FileError,
-                            DescribeByteComparisonFailure(comparison),
-                            {},
-                            candidate.metadata.path);
+                    if (!comparison->Succeeded()) {
                         candidate_failed = true;
                         break;
                     }
-                    if (comparison.contents_equal) {
+                    if (comparison->contents_equal) {
                         byte_equal_candidates.push_back(candidate);
                         candidate_matched = true;
                         break;
@@ -741,111 +737,20 @@ bool ScanSession::ProcessSizeGroup(
                 continue;
             }
 
-            if (options_.verification_mode == VerificationMode::FullBlake3) {
-                std::vector<FileMetadata> files;
-                std::vector<FileIdentity> verified_identities;
-                files.reserve(verified_candidates.size());
-                verified_identities.reserve(verified_candidates.size());
-                for (const VerifiedCandidate& candidate : verified_candidates) {
-                    files.push_back(candidate.metadata);
-                    verified_identities.push_back(candidate.full_identity);
-                }
-                publish_group(
-                    std::move(files),
-                    std::move(verified_identities),
-                    DuplicateVerification::FullBlake3,
-                    verified_candidates.front().fingerprint,
-                    true);
-                continue;
-            }
-
-            std::vector<std::vector<VerifiedCandidate>> byte_equal_buckets;
+            std::vector<FileMetadata> files;
+            std::vector<FileIdentity> verified_identities;
+            files.reserve(verified_candidates.size());
+            verified_identities.reserve(verified_candidates.size());
             for (const VerifiedCandidate& candidate : verified_candidates) {
-                bool candidate_failed{};
-                bool candidate_matched{};
-                for (auto& byte_equal_candidates : byte_equal_buckets) {
-                    const VerifiedCandidate& representative = byte_equal_candidates.front();
-                    if (!WaitForWorkerPermission(stop_token)) {
-                        return false;
-                    }
-                    UpdateStatistics([&](ScanStatistics& statistics) {
-                        statistics.current_path = candidate.metadata.path;
-                        statistics.current_file_bytes_read = 0U;
-                        statistics.current_file_total_bytes = candidate.metadata.size;
-                        ++statistics.byte_comparison_attempts;
-                    });
-                    const ByteComparisonResult comparison = byte_comparator.Compare(
-                        representative.metadata,
-                        representative.full_identity,
-                        candidate.metadata,
-                        candidate.full_identity,
-                        stop_token,
-                        [&](const std::uint64_t bytes_compared, const std::uint64_t total_bytes) {
-                            if (!WaitForWorkerPermission(stop_token)) {
-                                return false;
-                            }
-                            UpdateStatistics([&](ScanStatistics& statistics) {
-                                statistics.current_file_bytes_read = bytes_compared;
-                                statistics.current_file_total_bytes = total_bytes;
-                            });
-                            PublishProgressIfDue();
-                            return !stop_token.stop_requested();
-                        });
-                    if (stop_token.stop_requested()) {
-                        return false;
-                    }
-                    UpdateStatistics([&](ScanStatistics& statistics) {
-                        statistics.byte_comparison_bytes = SaturatingAdd(
-                            statistics.byte_comparison_bytes,
-                            comparison.bytes_compared);
-                    });
-                    if (!comparison.Succeeded()) {
-                        UpdateStatistics([](ScanStatistics& statistics) {
-                            ++statistics.byte_comparison_failures;
-                        });
-                        Publish(
-                            ScanEventKind::FileError,
-                            DescribeByteComparisonFailure(comparison),
-                            {},
-                            candidate.metadata.path);
-                        candidate_failed = true;
-                        break;
-                    }
-                    if (comparison.contents_equal) {
-                        byte_equal_candidates.push_back(candidate);
-                        candidate_matched = true;
-                        break;
-                    }
-                }
-                if (!candidate_failed && !candidate_matched) {
-                    byte_equal_buckets.push_back({candidate});
-                }
+                files.push_back(candidate.metadata);
+                verified_identities.push_back(candidate.full_identity);
             }
-
-            for (auto& byte_equal_candidates : byte_equal_buckets) {
-                if (byte_equal_candidates.size() < 2U) {
-                    UpdateStatistics([&](ScanStatistics& statistics) {
-                        statistics.byte_comparison_rejected_candidates = SaturatingAdd(
-                            statistics.byte_comparison_rejected_candidates,
-                            static_cast<std::uint64_t>(byte_equal_candidates.size()));
-                    });
-                    continue;
-                }
-                std::vector<FileMetadata> files;
-                std::vector<FileIdentity> verified_identities;
-                files.reserve(byte_equal_candidates.size());
-                verified_identities.reserve(byte_equal_candidates.size());
-                for (const VerifiedCandidate& candidate : byte_equal_candidates) {
-                    files.push_back(candidate.metadata);
-                    verified_identities.push_back(candidate.full_identity);
-                }
-                publish_group(
-                    std::move(files),
-                    std::move(verified_identities),
-                    DuplicateVerification::ByteForByte,
-                    byte_equal_candidates.front().fingerprint,
-                    true);
-            }
+            publish_group(
+                std::move(files),
+                std::move(verified_identities),
+                DuplicateVerification::FullBlake3,
+                verified_candidates.front().fingerprint,
+                true);
         }
     }
 

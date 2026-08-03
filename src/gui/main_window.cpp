@@ -25,7 +25,6 @@
 #include <filesystem>
 #include <iterator>
 #include <limits>
-#include <map>
 #include <memory>
 #include <mutex>
 #include <optional>
@@ -41,17 +40,14 @@ namespace {
 constexpr wchar_t kWindowClassName[] = L"EveryTwins.MainWindow";
 constexpr wchar_t kRangeEditorWindowClassName[] = L"EveryTwins.RangeEditor";
 constexpr wchar_t kScanDiagnosticsWindowClassName[] = L"EveryTwins.ScanDiagnostics";
-constexpr wchar_t kCleanupSelectionWindowClassName[] = L"EveryTwins.CleanupSelection";
 constexpr wchar_t kCleanupResultsWindowClassName[] = L"EveryTwins.CleanupResults";
 constexpr wchar_t kPreviewPaneWindowClassName[] = L"EveryTwins.PreviewPane";
 constexpr UINT kScanEventMessage = WM_APP + 101U;
 constexpr UINT kRangeEditorResultMessage = WM_APP + 102U;
 constexpr UINT kScanDiagnosticsClosedMessage = WM_APP + 103U;
-constexpr UINT kCleanupSelectionClosedMessage = WM_APP + 104U;
-constexpr UINT kCleanupPlanMessage = WM_APP + 105U;
-constexpr UINT kCleanupEventMessage = WM_APP + 106U;
-constexpr UINT kCleanupResultsClosedMessage = WM_APP + 107U;
-constexpr UINT kPreviewReadyMessage = WM_APP + 108U;
+constexpr UINT kCleanupEventMessage = WM_APP + 104U;
+constexpr UINT kCleanupResultsClosedMessage = WM_APP + 105U;
+constexpr UINT kPreviewReadyMessage = WM_APP + 106U;
 constexpr UINT_PTR kScanEventDrainTimer = 1U;
 constexpr UINT_PTR kCleanupEventDrainTimer = 2U;
 constexpr std::size_t kMaximumPendingScanEvents = 256U;
@@ -64,7 +60,6 @@ constexpr std::size_t kMaximumDiagnosticErrors = 256U;
 // The range editor is a separately created native window, so the standard
 // message loop needs this handle to provide dialog-style Tab and Escape keys.
 HWND g_active_range_editor{};
-HWND g_active_cleanup_selection{};
 
 LRESULT CALLBACK PreviewPaneWindowProcedure(
     const HWND window,
@@ -129,7 +124,6 @@ constexpr int kRangeExcludeBrowse = 3004;
 constexpr int kRangeIncludeRemove = 3005;
 constexpr int kRangeExcludeRemove = 3006;
 constexpr int kDiagnosticsErrorList = 3101;
-constexpr int kCleanupSelectionList = 3201;
 constexpr int kCleanupResultsList = 3301;
 
 struct ResultColumnSpec final {
@@ -357,13 +351,6 @@ struct ResultTotals final {
     std::size_t groups{};
     std::size_t files{};
 };
-
-[[nodiscard]] std::uint64_t SaturatingMultiply(
-    const std::uint64_t left,
-    const std::uint64_t right) {
-    const std::uint64_t maximum = (std::numeric_limits<std::uint64_t>::max)();
-    return left != 0U && right > maximum / left ? maximum : left * right;
-}
 
 [[nodiscard]] std::wstring FormatFileTimeForPreview(const FILETIME& file_time) {
     if (file_time.dwLowDateTime == 0U && file_time.dwHighDateTime == 0U) {
@@ -1209,387 +1196,6 @@ private:
            group.files.size() >= 2U && group.verified_identities.size() == group.files.size();
 }
 
-class CleanupSelectionDialog final {
-public:
-    CleanupSelectionDialog(const HWND owner, std::shared_ptr<const DuplicateGroup> group)
-        : owner_(owner), group_(std::move(group)) {
-    }
-
-    ~CleanupSelectionDialog() {
-        if (ui_font_ != nullptr) {
-            DeleteObject(ui_font_);
-        }
-    }
-
-    [[nodiscard]] HWND window() const noexcept {
-        return window_;
-    }
-
-    [[nodiscard]] bool Create() {
-        WNDCLASSEXW window_class{};
-        window_class.cbSize = sizeof(window_class);
-        window_class.style = CS_HREDRAW | CS_VREDRAW;
-        window_class.lpfnWndProc = WindowProcedure;
-        window_class.hInstance = GetModuleHandleW(nullptr);
-        window_class.hCursor = LoadCursorW(nullptr, IDC_ARROW);
-        window_class.hbrBackground = reinterpret_cast<HBRUSH>(COLOR_WINDOW + 1);
-        window_class.lpszClassName = kCleanupSelectionWindowClassName;
-        if (RegisterClassExW(&window_class) == 0 && GetLastError() != ERROR_CLASS_ALREADY_EXISTS) {
-            return false;
-        }
-
-        const UINT dpi = GetDpiForWindow(owner_);
-        UpdateUiFont(dpi);
-        window_ = CreateWindowExW(
-            WS_EX_DLGMODALFRAME,
-            kCleanupSelectionWindowClassName,
-            Text(TextId::GuiCleanupSelectionTitle),
-            WS_CAPTION | WS_SYSMENU | WS_THICKFRAME | WS_CLIPCHILDREN,
-            CW_USEDEFAULT,
-            CW_USEDEFAULT,
-            ScaleForDpi(860, dpi),
-            ScaleForDpi(520, dpi),
-            owner_,
-            nullptr,
-            GetModuleHandleW(nullptr),
-            this);
-        if (window_ == nullptr) {
-            return false;
-        }
-        g_active_cleanup_selection = window_;
-        ShowWindow(window_, SW_SHOW);
-        UpdateWindow(window_);
-        return true;
-    }
-
-private:
-    static LRESULT CALLBACK WindowProcedure(
-        const HWND window,
-        const UINT message,
-        const WPARAM w_param,
-        const LPARAM l_param) {
-        CleanupSelectionDialog* self = reinterpret_cast<CleanupSelectionDialog*>(
-            GetWindowLongPtrW(window, GWLP_USERDATA));
-        if (message == WM_NCCREATE) {
-            const auto* create = reinterpret_cast<const CREATESTRUCTW*>(l_param);
-            self = static_cast<CleanupSelectionDialog*>(create->lpCreateParams);
-            SetWindowLongPtrW(window, GWLP_USERDATA, reinterpret_cast<LONG_PTR>(self));
-            self->window_ = window;
-        }
-        return self != nullptr ? self->HandleMessage(message, w_param, l_param)
-                               : DefWindowProcW(window, message, w_param, l_param);
-    }
-
-    LRESULT HandleMessage(const UINT message, const WPARAM w_param, const LPARAM l_param) {
-        switch (message) {
-        case WM_CREATE:
-            return CreateControls() ? 0 : -1;
-        case WM_SIZE:
-            LayoutControls();
-            return 0;
-        case WM_GETMINMAXINFO: {
-            auto* min_max = reinterpret_cast<MINMAXINFO*>(l_param);
-            const UINT dpi = GetDpiForWindow(window_);
-            min_max->ptMinTrackSize.x = ScaleForDpi(600, dpi);
-            min_max->ptMinTrackSize.y = ScaleForDpi(360, dpi);
-            return 0;
-        }
-        case WM_DPICHANGED: {
-            UpdateUiFont(HIWORD(w_param));
-            const auto* suggested = reinterpret_cast<const RECT*>(l_param);
-            SetWindowPos(
-                window_,
-                nullptr,
-                suggested->left,
-                suggested->top,
-                suggested->right - suggested->left,
-                suggested->bottom - suggested->top,
-                SWP_NOZORDER | SWP_NOACTIVATE);
-            LayoutControls();
-            return 0;
-        }
-        case WM_SETTINGCHANGE:
-        case WM_FONTCHANGE:
-            UpdateUiFont(GetDpiForWindow(window_));
-            LayoutControls();
-            return 0;
-        case WM_COMMAND:
-            if (LOWORD(w_param) == IDOK) {
-                BuildPlanAndClose();
-            } else if (LOWORD(w_param) == IDCANCEL) {
-                DestroyWindow(window_);
-            }
-            return 0;
-        case WM_CTLCOLORSTATIC:
-            SetBkMode(reinterpret_cast<HDC>(w_param), TRANSPARENT);
-            return reinterpret_cast<LRESULT>(GetSysColorBrush(COLOR_WINDOW));
-        case WM_CTLCOLORBTN:
-            return reinterpret_cast<LRESULT>(GetSysColorBrush(COLOR_WINDOW));
-        case WM_CLOSE:
-            DestroyWindow(window_);
-            return 0;
-        case WM_NCDESTROY:
-            CompleteAndDestroy();
-            return 0;
-        default:
-            break;
-        }
-        return DefWindowProcW(window_, message, w_param, l_param);
-    }
-
-    [[nodiscard]] bool CreateControls() {
-        const auto create = [&](const wchar_t* class_name,
-                                const wchar_t* text,
-                                const DWORD style,
-                                const int id,
-                                const DWORD extended_style = 0) {
-            const HWND control = CreateWindowExW(
-                extended_style,
-                class_name,
-                text,
-                WS_CHILD | WS_VISIBLE | style,
-                0,
-                0,
-                0,
-                0,
-                window_,
-                reinterpret_cast<HMENU>(static_cast<INT_PTR>(id)),
-                nullptr,
-                nullptr);
-            if (control != nullptr && ui_font_ != nullptr) {
-                SendMessageW(control, WM_SETFONT, reinterpret_cast<WPARAM>(ui_font_), TRUE);
-            }
-            return control;
-        };
-
-        instruction_ = create(
-            L"STATIC",
-            Text(TextId::GuiCleanupSelectionInstruction),
-            SS_LEFT | SS_CENTERIMAGE | SS_ENDELLIPSIS | SS_NOPREFIX,
-            0);
-        verification_ = create(
-            L"STATIC",
-            VerificationDescription().c_str(),
-            SS_LEFT | SS_CENTERIMAGE | SS_ENDELLIPSIS | SS_NOPREFIX,
-            0);
-        files_ = create(
-            WC_LISTVIEWW,
-            L"",
-            LVS_REPORT | LVS_SHOWSELALWAYS | LVS_SINGLESEL | WS_TABSTOP,
-            kCleanupSelectionList,
-            WS_EX_CLIENTEDGE);
-        recycle_button_ = create(L"BUTTON", Text(TextId::GuiMoveToRecycleBin), BS_DEFPUSHBUTTON | WS_TABSTOP, IDOK);
-        cancel_button_ = create(L"BUTTON", Text(TextId::GuiCancel), BS_PUSHBUTTON | WS_TABSTOP, IDCANCEL);
-        if (instruction_ == nullptr || verification_ == nullptr || files_ == nullptr ||
-            recycle_button_ == nullptr || cancel_button_ == nullptr) {
-            return false;
-        }
-
-        ListView_SetExtendedListViewStyle(
-            files_,
-            LVS_EX_CHECKBOXES | LVS_EX_FULLROWSELECT | LVS_EX_DOUBLEBUFFER | LVS_EX_LABELTIP);
-        SetWindowTheme(files_, L"Explorer", nullptr);
-        AddColumn(0, Text(TextId::GuiColumnMoveToRecycleBin), ScaleForDpi(180, GetDpiForWindow(window_)));
-        AddColumn(1, Text(TextId::GuiColumnPath), ScaleForDpi(600, GetDpiForWindow(window_)));
-        for (std::size_t index = 0U; index < group_->files.size(); ++index) {
-            LVITEMW item{};
-            item.mask = LVIF_TEXT;
-            item.iItem = static_cast<int>(index);
-            item.pszText = const_cast<wchar_t*>(L"");
-            const int inserted = ListView_InsertItem(files_, &item);
-            if (inserted < 0) {
-                return false;
-            }
-            const std::wstring path = group_->files[index].path.native();
-            ListView_SetItemText(files_, inserted, 1, const_cast<wchar_t*>(path.c_str()));
-            ListView_SetCheckState(files_, inserted, index != 0U);
-        }
-        ListView_SetItemState(files_, 0, LVIS_SELECTED | LVIS_FOCUSED, LVIS_SELECTED | LVIS_FOCUSED);
-        LayoutControls();
-        return true;
-    }
-
-    void AddColumn(const int index, const wchar_t* title, const int width) const {
-        LVCOLUMNW column{};
-        column.mask = LVCF_TEXT | LVCF_WIDTH | LVCF_SUBITEM;
-        column.pszText = const_cast<wchar_t*>(title);
-        column.cx = width;
-        column.iSubItem = index;
-        ListView_InsertColumn(files_, index, &column);
-    }
-
-    [[nodiscard]] std::wstring VerificationDescription() const {
-        if (!group_) {
-            return Text(TextId::GuiVerificationInfoUnavailable);
-        }
-        switch (group_->verification) {
-        case DuplicateVerification::SameSizeCandidate:
-            return Text(TextId::GuiVerificationMetadataInfo);
-        case DuplicateVerification::SampleHashCandidate:
-            return Text(TextId::GuiVerificationSampleInfo);
-        case DuplicateVerification::FullBlake3:
-            return Text(TextId::GuiVerificationFullInfo);
-        case DuplicateVerification::ByteForByte:
-            return Text(TextId::GuiVerificationByteInfo);
-        }
-        return Text(TextId::GuiVerificationScanInfo);
-    }
-
-    void BuildPlanAndClose() {
-        if (!group_ || group_->files.size() < 2U) {
-            MessageBoxW(window_, Text(TextId::GuiCleanupGroupNoPath), Text(TextId::AppTitle), MB_OK | MB_ICONERROR);
-            return;
-        }
-
-        auto plan = std::make_unique<CleanupPlan>();
-        plan->group = group_;
-        const int file_count = ListView_GetItemCount(files_);
-        for (int index = 0; index < file_count; ++index) {
-            if (ListView_GetCheckState(files_, index) == FALSE) {
-                plan->retained_index = static_cast<std::size_t>(index);
-                break;
-            }
-        }
-        for (std::size_t index = 0U; index < group_->files.size(); ++index) {
-            if (ListView_GetCheckState(files_, static_cast<int>(index)) != FALSE) {
-                plan->target_indices.push_back(index);
-            }
-        }
-        // A retained path may appear between two checked paths.  Do not stop
-        // collecting targets at the first unchecked item; every checked path
-        // belongs in the same cleanup plan.
-        const bool has_retained = plan->target_indices.size() < group_->files.size();
-        if (plan->target_indices.empty() || !has_retained) {
-            MessageBoxW(
-                window_,
-                Text(TextId::GuiCleanupNoSelection),
-                Text(TextId::AppTitle),
-                MB_OK | MB_ICONWARNING);
-            return;
-        }
-        for (const std::size_t target_index : plan->target_indices) {
-            const auto item = HasContentRevalidation(*group_)
-                ? MakeRecycleBinCleanupItem(*group_, target_index, plan->retained_index)
-                : MakeUserSelectedRecycleBinCleanupItem(*group_, target_index, plan->retained_index);
-            if (!item.has_value()) {
-                MessageBoxW(
-                    window_,
-                    Text(TextId::GuiCleanupRequestBuildFailed),
-                    Text(TextId::AppTitle),
-                    MB_OK | MB_ICONERROR);
-                return;
-            }
-        }
-
-        const std::wstring confirmation = FormatText(
-            TextId::GuiCleanupConfirmationTemplate,
-            {std::to_wstring(plan->target_indices.size())});
-        if (MessageBoxW(
-                window_,
-                confirmation.c_str(),
-                Text(TextId::GuiCleanupConfirmationTitle),
-                MB_OKCANCEL | MB_ICONWARNING) != IDOK) {
-            return;
-        }
-        pending_plan_ = std::move(plan);
-        DestroyWindow(window_);
-    }
-
-    void UpdateUiFont(const UINT dpi) {
-        NONCLIENTMETRICSW metrics{};
-        metrics.cbSize = sizeof(metrics);
-        if (SystemParametersInfoForDpi(SPI_GETNONCLIENTMETRICS, sizeof(metrics), &metrics, 0, dpi) == FALSE) {
-            return;
-        }
-        HFONT replacement = CreateFontIndirectW(&metrics.lfMessageFont);
-        if (replacement == nullptr) {
-            return;
-        }
-        const HFONT previous = ui_font_;
-        ui_font_ = replacement;
-        for (const HWND control : {instruction_, verification_, files_, recycle_button_, cancel_button_}) {
-            if (control != nullptr) {
-                SendMessageW(control, WM_SETFONT, reinterpret_cast<WPARAM>(ui_font_), TRUE);
-            }
-        }
-        if (previous != nullptr) {
-            DeleteObject(previous);
-        }
-    }
-
-    [[nodiscard]] int MeasureTextHeight() const {
-        HDC device_context = GetDC(window_);
-        if (device_context == nullptr) {
-            return ScaleForDpi(16, GetDpiForWindow(window_));
-        }
-        const HGDIOBJ previous_font = SelectObject(device_context, ui_font_);
-        TEXTMETRICW metrics{};
-        GetTextMetricsW(device_context, &metrics);
-        SelectObject(device_context, previous_font);
-        ReleaseDC(window_, device_context);
-        return metrics.tmHeight + metrics.tmExternalLeading;
-    }
-
-    void LayoutControls() const {
-        if (window_ == nullptr || files_ == nullptr) {
-            return;
-        }
-        RECT client{};
-        GetClientRect(window_, &client);
-        const UINT dpi = GetDpiForWindow(window_);
-        const int margin = ScaleForDpi(10, dpi);
-        const int gap = ScaleForDpi(6, dpi);
-        const int text_height = (std::max)(MeasureTextHeight(), ScaleForDpi(12, dpi));
-        const int row_height = (std::max)(ScaleForDpi(24, dpi), text_height + ScaleForDpi(8, dpi));
-        const int button_width = (std::max)(ScaleForDpi(108, dpi), ScaleForDpi(4, dpi) * text_height);
-        const int client_width = client.right - client.left;
-        const int client_height = client.bottom - client.top;
-        const int buttons_y = client_height - margin - row_height;
-        const int list_y = margin + row_height * 2 + gap;
-        const int list_height = (std::max)(row_height * 3, buttons_y - gap - list_y);
-        MoveWindow(instruction_, margin, margin, client_width - margin * 2, row_height, TRUE);
-        MoveWindow(verification_, margin, margin + row_height, client_width - margin * 2, row_height, TRUE);
-        MoveWindow(files_, margin, list_y, client_width - margin * 2, list_height, TRUE);
-        MoveWindow(cancel_button_, client_width - margin - button_width, buttons_y, button_width, row_height, TRUE);
-        MoveWindow(recycle_button_, client_width - margin * 2 - button_width * 2 - gap, buttons_y, button_width * 2, row_height, TRUE);
-        ListView_SetColumnWidth(files_, 0, ScaleForDpi(180, dpi));
-        ListView_SetColumnWidth(files_, 1, LVSCW_AUTOSIZE_USEHEADER);
-    }
-
-    void CompleteAndDestroy() {
-        const HWND completed_window = window_;
-        window_ = nullptr;
-        if (g_active_cleanup_selection == completed_window) {
-            g_active_cleanup_selection = nullptr;
-        }
-        if (owner_ != nullptr && IsWindow(owner_) != FALSE) {
-            if (pending_plan_) {
-                CleanupPlan* result = pending_plan_.release();
-                if (PostMessageW(owner_, kCleanupPlanMessage, 0, reinterpret_cast<LPARAM>(result)) == FALSE) {
-                    delete result;
-                }
-            }
-            SendMessageW(
-                owner_,
-                kCleanupSelectionClosedMessage,
-                reinterpret_cast<WPARAM>(this),
-                reinterpret_cast<LPARAM>(completed_window));
-        }
-        delete this;
-    }
-
-    HWND owner_{};
-    HWND window_{};
-    HWND instruction_{};
-    HWND verification_{};
-    HWND files_{};
-    HWND recycle_button_{};
-    HWND cancel_button_{};
-    HFONT ui_font_{};
-    std::shared_ptr<const DuplicateGroup> group_{};
-    std::unique_ptr<CleanupPlan> pending_plan_{};
-};
-
 [[nodiscard]] std::wstring DescribeCleanupResult(const RecycleBinCleanupResult& result) {
     if (result.Recycled()) {
         return Text(TextId::GuiCleanupStatusMoved);
@@ -2173,18 +1779,6 @@ private:
                 scan_diagnostics_window_ = nullptr;
             }
             return 0;
-        case kCleanupPlanMessage: {
-            std::unique_ptr<CleanupPlan> plan(reinterpret_cast<CleanupPlan*>(l_param));
-            if (plan) {
-                StartCleanup(std::move(*plan));
-            }
-            return 0;
-        }
-        case kCleanupSelectionClosedMessage:
-            if (reinterpret_cast<HWND>(l_param) == cleanup_selection_window_) {
-                cleanup_selection_window_ = nullptr;
-            }
-            return 0;
         case kCleanupResultsClosedMessage:
             if (reinterpret_cast<CleanupResultsWindow*>(w_param) == cleanup_results_ &&
                 reinterpret_cast<HWND>(l_param) == cleanup_results_window_) {
@@ -2203,9 +1797,6 @@ private:
             }
             if (scan_diagnostics_window_ != nullptr && IsWindow(scan_diagnostics_window_) != FALSE) {
                 DestroyWindow(scan_diagnostics_window_);
-            }
-            if (cleanup_selection_window_ != nullptr && IsWindow(cleanup_selection_window_) != FALSE) {
-                DestroyWindow(cleanup_selection_window_);
             }
             if (cleanup_results_window_ != nullptr && IsWindow(cleanup_results_window_) != FALSE) {
                 DestroyWindow(cleanup_results_window_);
@@ -2427,24 +2018,6 @@ private:
             return false;
         }
 
-        logical_metric_ = create(
-            L"STATIC",
-            Text(TextId::GuiLogicalMetricInitial),
-            SS_LEFT | SS_CENTERIMAGE | SS_ENDELLIPSIS | SS_NOPREFIX,
-            0);
-        reclaimable_metric_ = create(
-            L"STATIC",
-            Text(TextId::GuiReclaimableMetricInitial),
-            SS_LEFT | SS_CENTERIMAGE | SS_ENDELLIPSIS | SS_NOPREFIX,
-            0);
-        selected_metric_ = create(
-            L"STATIC",
-            Text(TextId::GuiSelectedMetricNone),
-            SS_LEFT | SS_CENTERIMAGE | SS_ENDELLIPSIS | SS_NOPREFIX,
-            0);
-        for (const HWND metric : {logical_metric_, reclaimable_metric_, selected_metric_}) {
-            ShowWindow(metric, SW_HIDE);
-        }
         status_ = CreateWindowExW(
             0,
             STATUSCLASSNAMEW,
@@ -2643,9 +2216,6 @@ private:
                  preview_location_,
                  preview_created_,
                  preview_modified_,
-                 logical_metric_,
-                 reclaimable_metric_,
-                 selected_metric_,
                  status_}) {
             if (control != nullptr) {
                 SendMessageW(control, WM_SETFONT, reinterpret_cast<WPARAM>(ui_font_), TRUE);
@@ -2977,9 +2547,6 @@ private:
         } else {
             preview_thumbnail_request_width_ = 0;
         }
-        for (const HWND metric : {logical_metric_, reclaimable_metric_, selected_metric_}) {
-            ShowWindow(metric, SW_HIDE);
-        }
     }
 
     void TogglePreviewPane() {
@@ -3012,7 +2579,7 @@ private:
             ShowScanDiagnostics();
             return;
         case kCommandCleanupCheckedFiles:
-            ShowCleanupSelection();
+            ConfirmCheckedFilesCleanup();
             return;
         case kCommandCleanupHistory:
             ShowCleanupHistory();
@@ -4051,16 +3618,12 @@ private:
     }
 
     void UpdateCleanupCommand() const {
-        UpdateSelectedCleanupMetric();
         UpdateStatusBar();
         HMENU menu = GetMenu(hwnd_);
         if (menu == nullptr) {
             return;
         }
-        const bool enabled = !cleanup_active_ &&
-                             (cleanup_selection_window_ == nullptr ||
-                              IsWindow(cleanup_selection_window_) == FALSE) &&
-                             HasCheckedResultFiles();
+        const bool enabled = !cleanup_active_ && HasCheckedResultFiles();
         EnableMenuItem(
             menu,
             kCommandCleanupCheckedFiles,
@@ -4068,13 +3631,9 @@ private:
         DrawMenuBar(hwnd_);
     }
 
-    void ShowCleanupSelection() {
+    void ConfirmCheckedFilesCleanup() {
         if (cleanup_active_) {
             SetStatus(Text(TextId::GuiCleanupAlreadyRunningStatus));
-            return;
-        }
-        if (cleanup_selection_window_ != nullptr && IsWindow(cleanup_selection_window_) != FALSE) {
-            SetForegroundWindow(cleanup_selection_window_);
             return;
         }
         std::deque<CleanupPlan> plans;
@@ -4193,13 +3752,11 @@ private:
 
         std::vector<CleanupWorkItem> work_items;
         work_items.reserve(plan.target_indices.size());
-        selected_reclaimable_bytes_by_volume_.clear();
         for (const std::size_t target_index : plan.target_indices) {
             const std::optional<RecycleBinCleanupItem> item = HasContentRevalidation(*plan.group)
                 ? MakeRecycleBinCleanupItem(*plan.group, target_index, plan.retained_index)
                 : MakeUserSelectedRecycleBinCleanupItem(*plan.group, target_index, plan.retained_index);
             if (!item.has_value()) {
-                selected_reclaimable_bytes_by_volume_.clear();
                 MessageBoxW(
                     hwnd_,
                     Text(TextId::GuiCleanupPlanFailed),
@@ -4218,38 +3775,17 @@ private:
                 *item});
         }
         if (work_items.empty()) {
-            selected_reclaimable_bytes_by_volume_.clear();
             return;
         }
 
         const PhysicalSpaceEstimate selected_estimate =
             EstimateSelectedReclaimableSpace(*plan.group, plan.target_indices);
-        if (selected_estimate.complete) {
-            for (const auto& [volume_serial, bytes] : selected_estimate.reclaimable_bytes_by_volume) {
-                std::wstring volume = FormatText(TextId::GuiVolumeTemplate, {std::to_wstring(volume_serial)});
-                for (const std::size_t target_index : plan.target_indices) {
-                    if (plan.group->verified_identities[target_index].volume_serial == volume_serial) {
-                        const std::wstring root = plan.group->files[target_index].path.root_path().native();
-                        if (!root.empty()) {
-                            volume = root;
-                        }
-                        break;
-                    }
-                }
-                selected_reclaimable_bytes_by_volume_[volume] = bytes;
-            }
-        }
-
-        std::uint64_t selected_total{};
-        for (const auto& [volume, bytes] : selected_reclaimable_bytes_by_volume_) {
-            static_cast<void>(volume);
-            selected_total = SaturatingAdd(selected_total, bytes);
-        }
+        const std::uint64_t selected_total =
+            selected_estimate.complete ? selected_estimate.reclaimable_bytes : 0U;
         PreparePendingCleanupEvents();
         cleanup_active_ = true;
-        cleanup_session_id_ = L"gui-" + std::to_wstring(GetCurrentProcessId()) + L"-" +
-                              std::to_wstring(GetTickCount64());
-        UpdateSelectedCleanupMetric();
+        std::wstring cleanup_session_id = L"gui-" + std::to_wstring(GetCurrentProcessId()) + L"-" +
+                                          std::to_wstring(GetTickCount64());
         UpdateCleanupCommand();
         SetStatus(FormatText(TextId::GuiCleanupStartingTemplate, {std::to_wstring(work_items.size())}));
         UpdateCleanupHistorySummary(
@@ -4258,7 +3794,7 @@ private:
         cleanup_worker_ = std::jthread(
             [this,
              work_items = std::move(work_items),
-             session_id = cleanup_session_id_,
+             session_id = std::move(cleanup_session_id),
              selected_total](const std::stop_token stop_token) mutable {
                 const RecycleBinAuditPathResult audit_path = GetDefaultRecycleBinAuditLogPath();
                 std::size_t completed{};
@@ -4410,14 +3946,12 @@ private:
                 FormatText(
                     TextId::GuiCleanupFinishedTemplate,
                     {std::to_wstring(event.completed_count), std::to_wstring(event.total_count)}));
-            selected_reclaimable_bytes_by_volume_.clear();
             if (!queued_cleanup_plans_.empty()) {
                 CleanupPlan next = std::move(queued_cleanup_plans_.front());
                 queued_cleanup_plans_.pop_front();
                 StartCleanup(std::move(next));
                 return;
             }
-            UpdateSelectedCleanupMetric();
             UpdateCleanupCommand();
             return;
         }
@@ -4443,7 +3977,6 @@ private:
         UpdateCleanupHistorySummary(FormatText(
             TextId::GuiCleanupRunningUpdateTemplate,
             {std::to_wstring(event.completed_count), std::to_wstring(event.total_count)}));
-        UpdateSelectedCleanupMetric();
         UpdateCleanupCommand();
     }
 
@@ -4481,30 +4014,6 @@ private:
             RebuildResultDisplayRows();
             return;
         }
-    }
-
-    [[nodiscard]] std::uint64_t LogicalDuplicateBytesForDisplayedGroups() const {
-        std::uint64_t total{};
-        for (const std::shared_ptr<const DuplicateGroup>& group : result_groups_) {
-            if (!group) {
-                continue;
-            }
-            total = SaturatingAdd(
-                total,
-                SaturatingMultiply(group->file_size, static_cast<std::uint64_t>(group->files.size())));
-        }
-        return total;
-    }
-
-    [[nodiscard]] std::size_t LogicalDuplicatePathCountForDisplayedGroups() const {
-        std::size_t total{};
-        for (const std::shared_ptr<const DuplicateGroup>& group : result_groups_) {
-            if (!group || group->files.size() > (std::numeric_limits<std::size_t>::max)() - total) {
-                return (std::numeric_limits<std::size_t>::max)();
-            }
-            total += group->files.size();
-        }
-        return total;
     }
 
     [[nodiscard]] ResultTotals DisplayedResultTotals() const {
@@ -4557,24 +4066,6 @@ private:
             }
         }
         return summary;
-    }
-
-    void UpdateSelectedCleanupMetric() const {
-        if (reclaimable_metric_ == nullptr && selected_metric_ == nullptr) {
-            return;
-        }
-        const SelectedFileSummary summary = SelectedFileTotals();
-        if (reclaimable_metric_ != nullptr) {
-            SetWindowTextW(
-                reclaimable_metric_,
-                FormatText(TextId::GuiReclaimableMetricTemplate, {FormatByteCount(summary.bytes)}).c_str());
-        }
-        if (selected_metric_ != nullptr) {
-            const std::wstring text = summary.count == 0U
-                ? Text(TextId::GuiSelectedMetricNone)
-                : FormatText(TextId::GuiSelectedMetricCountTemplate, {std::to_wstring(summary.count)});
-            SetWindowTextW(selected_metric_, text.c_str());
-        }
     }
 
     void StopCleanupAndDiscardPendingEvents() {
@@ -4976,17 +4467,6 @@ private:
         if (scan_diagnostics_ != nullptr) {
             scan_diagnostics_->UpdateStatistics(displayed_statistics_);
         }
-        const std::uint64_t logical_duplicate_bytes = LogicalDuplicateBytesForDisplayedGroups();
-        const std::size_t logical_duplicate_paths = LogicalDuplicatePathCountForDisplayedGroups();
-        SetWindowTextW(
-            logical_metric_,
-            FormatText(
-                TextId::GuiLogicalMetricTemplate,
-                {FormatByteCount(logical_duplicate_bytes),
-                 std::to_wstring(result_groups_.size()),
-                 std::to_wstring(logical_duplicate_paths)})
-                .c_str());
-        UpdateSelectedCleanupMetric();
         UpdateStatusBar();
     }
 
@@ -5289,9 +4769,6 @@ private:
     bool preview_visible_{true};
     int preview_thumbnail_request_width_{};
     HIMAGELIST result_state_images_{};
-    HWND logical_metric_{};
-    HWND reclaimable_metric_{};
-    HWND selected_metric_{};
     HWND status_{};
     bool preview_status_pressed_{};
     HFONT ui_font_{};
@@ -5299,7 +4776,6 @@ private:
     std::wstring status_text_{Text(TextId::GuiReady)};
     HWND range_editor_window_{};
     HWND scan_diagnostics_window_{};
-    HWND cleanup_selection_window_{};
     HWND cleanup_results_window_{};
     ScanDiagnosticsWindow* scan_diagnostics_{};
     CleanupResultsWindow* cleanup_results_{};
@@ -5322,8 +4798,6 @@ private:
     bool cleanup_active_{};
     std::jthread cleanup_worker_{};
     std::deque<CleanupPlan> queued_cleanup_plans_{};
-    std::wstring cleanup_session_id_{};
-    std::map<std::wstring, std::uint64_t> selected_reclaimable_bytes_by_volume_{};
     std::vector<CleanupHistoryEntry> cleanup_history_entries_{};
     std::wstring cleanup_history_summary_{Text(TextId::GuiCleanupHistoryInitial)};
     ScanState displayed_control_state_{ScanState::Created};
@@ -5361,10 +4835,6 @@ int RunApplication(const HINSTANCE instance, const int show_command) {
     while (GetMessageW(&message, nullptr, 0, 0) > 0) {
         if (g_active_range_editor != nullptr && IsWindow(g_active_range_editor) != FALSE &&
             IsDialogMessageW(g_active_range_editor, &message) != FALSE) {
-            continue;
-        }
-        if (g_active_cleanup_selection != nullptr && IsWindow(g_active_cleanup_selection) != FALSE &&
-            IsDialogMessageW(g_active_cleanup_selection, &message) != FALSE) {
             continue;
         }
         TranslateMessage(&message);
