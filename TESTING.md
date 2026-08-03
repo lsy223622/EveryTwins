@@ -62,6 +62,25 @@ candidates can pass only the ordinary-file preflight and that the former is seri
 `userConfirmedCandidate:true`; this is not a content-equality assertion. It
 does not call the Windows Shell recycle operation.
 
+## Reusable GUI smoke interface
+
+`scripts/Invoke-GuiSmokeTest.ps1` drives the native window through its stable
+Win32 control IDs. It selects a single test directory, unlimited minimum size,
+and sample-hash verification, starts a scan, checks that the window remains
+responsive, and reports whether the virtual result list received rows. It never
+opens the cleanup command or deletes files. The default root is `T:\test\1`;
+pass `-TestRoot` to use another disposable directory:
+
+```powershell
+.\scripts\Invoke-GuiSmokeTest.ps1 -TestRoot 'T:\test\1'
+```
+
+Use `-KeepOpen` when a manual visual check should follow the automated steps.
+Because sample-hash mode reads small candidates and samples large candidates,
+the test root must contain only files the user has explicitly provided for
+testing. The script is intentionally separate from the core fixture suite so
+it can be rerun after UI changes without connecting to the test harness.
+
 ## Requires an explicit request
 
 Do not run a test that does any of the following unless the user specifically

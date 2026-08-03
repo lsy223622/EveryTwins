@@ -47,19 +47,22 @@ prototype that:
   Everything, reads files, or deletes files from its window procedure. Its
   embedded manifest requests the system Common Controls v6 activation context,
   so standard controls follow the current Windows visual style; the result list
-  uses the native Explorer theme subclass. The native status bar continuously
-  reports candidate/skip counts, checked groups, verification-stage counts, and
-  confirmed groups without consuming an additional UI row; it falls back to a
-  single status pane when the window is too narrow. The same status bar also
-  reports the logical duplicate volume across all displayed groups, the logical
-  size and count of currently checked files, and the expected release total.
+  uses the native Explorer theme subclass. The native status bar keeps a short
+  left-side activity message and a compact right-side selected/total summary
+  for groups, files, and volume;
+  it falls back to a single status pane when the window is too narrow. Detailed
+  candidate/skip and verification-stage counters remain available from
+  **扫描统计…**. A borderless bottom-right preview-pane icon toggles the
+  Explorer-style pane without taking another function-area row.
   The owner-data result list occupies the body between the function area and
   status bar, while a right-side Explorer-style preview pane shows a Shell
   thumbnail plus filename, type, size, location, creation time, and modified
-  time for the selected group/file. The pane can be toggled from the native
-  menu; its thumbnail is fitted to the available pane width without allowing
+  time for the selected group/file. The pane can be toggled from the status-bar
+  icon; its thumbnail is fitted to the available pane width without allowing
   the image height to exceed that width. Group rows summarize the drive roots
-  represented by their files in the path column.
+  represented by their files in the path column. Right-clicking the result-list
+  header opens a checked column-visibility menu; hidden columns retain their
+  data and can be restored without restarting a scan.
 * implements Milestone 6 cleanup selection in the native GUI and
   `recycle_bin_cleanup` in the core library. Result groups can be expanded to
   their individual files and both levels have checkboxes. Checking a group
@@ -192,6 +195,15 @@ Run the disposable core fixture tests with:
 ```powershell
 . .\scripts\Enter-BuildEnv.ps1
 ctest --test-dir .\out\build\vs2022-x64 -C Debug --output-on-failure
+```
+
+For a reusable native-GUI smoke check against an explicitly provided test
+directory, use `scripts/Invoke-GuiSmokeTest.ps1`. It selects unlimited size and
+sample-hash verification, checks window responsiveness and progressive rows,
+and never invokes cleanup:
+
+```powershell
+.\scripts\Invoke-GuiSmokeTest.ps1 -TestRoot 'T:\test\1'
 ```
 
 For product scope, safety guarantees, and later milestones, read
