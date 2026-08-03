@@ -71,6 +71,8 @@ add_library(everytwins_core STATIC
     src/core/everything_client.cpp
     src/core/candidate_scope.cpp
     src/core/full_hasher.cpp
+    src/core/localization.cpp
+    src/core/localization_zh_cn.cpp
     src/core/physical_space.cpp
     src/core/recycle_bin_cleanup.cpp
     src/core/sample_hasher.cpp

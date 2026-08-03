@@ -1,6 +1,7 @@
 #include "everytwins/recycle_bin_cleanup.h"
 
 #include "everytwins/byte_comparator.h"
+#include "everytwins/localization.h"
 #include "file_identity_internal.h"
 
 #include <ShlObj.h>
@@ -120,7 +121,9 @@ private:
 }
 
 [[nodiscard]] std::wstring DescribeWin32Error(const wchar_t* operation, const DWORD error_code) {
-    return std::wstring(operation) + L" failed (Win32 error " + std::to_wstring(error_code) + L").";
+    return FormatText(
+        TextId::CoreCleanupOperationFailedTemplate,
+        {operation, std::to_wstring(error_code)});
 }
 
 void SetFailure(
@@ -159,7 +162,7 @@ void SetFailure(
             result,
             RecycleBinCleanupStatus::InvalidRequest,
             ERROR_INVALID_PARAMETER,
-            L"The cleanup request does not contain a target path.");
+            Text(TextId::CoreCleanupMissingTarget));
         return false;
     }
     if (item.user_confirmed_candidate) {
@@ -169,7 +172,7 @@ void SetFailure(
                 result,
                 RecycleBinCleanupStatus::InvalidRequest,
                 ERROR_INVALID_DATA,
-                L"A user-confirmed candidate cleanup must retain a different path.");
+                Text(TextId::CoreCleanupRetainedPathRequired));
             return false;
         }
         return true;
@@ -179,7 +182,7 @@ void SetFailure(
             result,
             RecycleBinCleanupStatus::InvalidRequest,
             ERROR_INVALID_PARAMETER,
-            L"The cleanup request does not contain a confirmed file identity.");
+            Text(TextId::CoreCleanupMissingIdentity));
         return false;
     }
     if (item.file.size != item.expected_identity->size ||
@@ -188,7 +191,7 @@ void SetFailure(
             result,
             RecycleBinCleanupStatus::InvalidRequest,
             ERROR_INVALID_DATA,
-            L"The cleanup request metadata does not match its confirmed file identity.");
+            Text(TextId::CoreCleanupMetadataMismatch));
         return false;
     }
 
@@ -198,7 +201,7 @@ void SetFailure(
             result,
             RecycleBinCleanupStatus::NotContentConfirmed,
             ERROR_NOT_SUPPORTED,
-            L"Only complete BLAKE3 or byte-for-byte confirmed groups can be recycled.");
+            Text(TextId::CoreCleanupVerificationRequired));
         return false;
     }
     if (!item.retained_file.has_value() || !item.retained_identity.has_value() ||
@@ -207,7 +210,7 @@ void SetFailure(
             result,
             RecycleBinCleanupStatus::InvalidRequest,
             ERROR_INVALID_DATA,
-            L"A cleanup request must retain a different confirmed path.");
+            Text(TextId::CoreCleanupDifferentRetainedPath));
         return false;
     }
     if (item.retained_file->size != item.retained_identity->size ||
@@ -216,7 +219,7 @@ void SetFailure(
             result,
             RecycleBinCleanupStatus::InvalidRequest,
             ERROR_INVALID_DATA,
-            L"The retained file metadata does not match its confirmed identity.");
+            Text(TextId::CoreCleanupRetainedIdentityMismatch));
         return false;
     }
     if (item.verification == DuplicateVerification::FullBlake3) {
@@ -225,7 +228,7 @@ void SetFailure(
                 result,
                 RecycleBinCleanupStatus::InvalidRequest,
                 ERROR_INVALID_DATA,
-                L"The BLAKE3-confirmed cleanup request has no expected digest.");
+                Text(TextId::CoreCleanupMissingDigest));
             return false;
         }
         return true;
@@ -233,7 +236,11 @@ void SetFailure(
     if (item.verification == DuplicateVerification::ByteForByte) {
         return true;
     }
-    SetFailure(result, RecycleBinCleanupStatus::InvalidRequest, ERROR_INVALID_PARAMETER, L"Unknown verification mode.");
+    SetFailure(
+        result,
+        RecycleBinCleanupStatus::InvalidRequest,
+        ERROR_INVALID_PARAMETER,
+        Text(TextId::CoreCleanupUnknownVerificationMode));
     return false;
 }
 
@@ -252,19 +259,19 @@ void SetFailure(
     if (handle.get() == INVALID_HANDLE_VALUE) {
         const DWORD error_code = ::GetLastError();
         SetFailure(result, StatusFromWin32Error(error_code), error_code,
-                   DescribeWin32Error(L"Opening a user-selected candidate for deletion preflight", error_code));
+                   DescribeWin32Error(Text(TextId::CoreCleanupOpenUserCandidate), error_code));
         return false;
     }
     DWORD identity_error{};
     const FileIdentityReadStatus identity_status = ReadFileIdentity(handle.get(), actual_identity, identity_error);
     if (identity_status == FileIdentityReadStatus::Unsupported) {
         SetFailure(result, RecycleBinCleanupStatus::UnsupportedFile, identity_error,
-                   L"Directories and reparse points cannot be recycled by EveryTwins.");
+                   Text(TextId::CoreCleanupDirectoryUnsupported));
         return false;
     }
     if (identity_status == FileIdentityReadStatus::Failed) {
         SetFailure(result, StatusFromWin32Error(identity_error), identity_error,
-                   DescribeWin32Error(L"Reading a user-selected candidate identity for deletion preflight", identity_error));
+                   DescribeWin32Error(Text(TextId::CoreCleanupReadUserCandidateIdentity), identity_error));
         return false;
     }
     return true;
@@ -289,7 +296,7 @@ void SetFailure(
             result,
             StatusFromWin32Error(error_code),
             error_code,
-            DescribeWin32Error(L"Opening a file for deletion preflight", error_code));
+            DescribeWin32Error(Text(TextId::CoreCleanupOpenFile), error_code));
         return false;
     }
 
@@ -301,7 +308,7 @@ void SetFailure(
             result,
             RecycleBinCleanupStatus::UnsupportedFile,
             identity_error,
-            L"Directories and reparse points cannot be recycled by EveryTwins.");
+            Text(TextId::CoreCleanupDirectoryUnsupported));
         return false;
     }
     if (identity_status == FileIdentityReadStatus::Failed) {
@@ -309,7 +316,7 @@ void SetFailure(
             result,
             StatusFromWin32Error(identity_error),
             identity_error,
-            DescribeWin32Error(L"Reading a file identity for deletion preflight", identity_error));
+            DescribeWin32Error(Text(TextId::CoreCleanupReadFileIdentity), identity_error));
         return false;
     }
     if (!actual_identity.IsSameFileVersion(expected_identity)) {
@@ -317,7 +324,7 @@ void SetFailure(
             result,
             RecycleBinCleanupStatus::ChangedSinceVerification,
             ERROR_FILE_INVALID,
-            L"The file changed or was replaced after duplicate verification.");
+            Text(TextId::CoreCleanupChangedAfterVerification));
         return false;
     }
     return true;
@@ -524,7 +531,7 @@ void SetFailure(
     const std::filesystem::path& audit_log_path,
     std::wstring& error_message) {
     if (audit_log_path.empty()) {
-        error_message = L"The recycle audit log path is empty.";
+        error_message = Text(TextId::CoreCleanupAuditPathEmpty);
         return false;
     }
     std::error_code error;
@@ -532,13 +539,13 @@ void SetFailure(
     if (!parent.empty()) {
         std::filesystem::create_directories(parent, error);
         if (error) {
-            error_message = L"Could not create the recycle audit directory.";
+            error_message = Text(TextId::CoreCleanupAuditDirectoryCreateFailed);
             return false;
         }
     }
     std::ofstream output(audit_log_path, std::ios::binary | std::ios::app);
     if (!output) {
-        error_message = L"Could not open the recycle audit log for append.";
+        error_message = Text(TextId::CoreCleanupAuditOpenFailed);
         return false;
     }
     return true;
@@ -551,7 +558,7 @@ void SetFailure(
             result,
             RecycleBinCleanupStatus::RecycleBinUnavailable,
             ERROR_NOT_SUPPORTED,
-            L"Only local fixed or removable volumes with explicit Shell recycle semantics are supported.");
+            Text(TextId::CoreCleanupVolumeUnsupported));
         return result;
     }
 
@@ -562,7 +569,7 @@ void SetFailure(
             result,
             RecycleBinCleanupStatus::ShellFailure,
             ERROR_NOT_READY,
-            L"Could not initialize COM for the Windows Shell recycle operation.");
+            Text(TextId::CoreCleanupComInitializationFailed));
         return result;
     }
 
@@ -578,7 +585,7 @@ void SetFailure(
             result,
             RecycleBinCleanupStatus::ShellFailure,
             ERROR_NOT_READY,
-            L"Could not create the Windows Shell file-operation object.");
+            Text(TextId::CoreCleanupFileOperationCreateFailed));
         return result;
     }
 
@@ -594,7 +601,7 @@ void SetFailure(
             result,
             RecycleBinCleanupStatus::ShellFailure,
             ERROR_NOT_SUPPORTED,
-            L"Windows Shell rejected the required recycle-bin-only operation flags.");
+            Text(TextId::CoreCleanupRecycleFlagsRejected));
         return result;
     }
 
@@ -609,7 +616,7 @@ void SetFailure(
             result,
             RecycleBinCleanupStatus::RecycleBinUnavailable,
             ERROR_NOT_FOUND,
-            L"Windows Shell could not resolve the file for a recycle-bin operation.");
+            Text(TextId::CoreCleanupShellResolveFailed));
         return result;
     }
 
@@ -626,7 +633,7 @@ void SetFailure(
             result,
             RecycleBinCleanupStatus::ShellFailure,
             ERROR_GEN_FAILURE,
-            L"Windows Shell did not complete the recycle-bin operation.");
+            Text(TextId::CoreCleanupShellIncomplete));
         return result;
     }
     if (FAILED(aborted_result) || result.shell_operation_aborted) {
@@ -635,13 +642,13 @@ void SetFailure(
             result,
             RecycleBinCleanupStatus::Cancelled,
             ERROR_CANCELLED,
-            L"Windows Shell aborted the recycle-bin operation.");
+            Text(TextId::CoreCleanupShellAborted));
         return result;
     }
 
     result.status = RecycleBinCleanupStatus::Recycled;
     result.moved_to_recycle_bin = true;
-    result.message = L"Moved to the Windows Recycle Bin.";
+    result.message = Text(TextId::CoreCleanupMovedToRecycleBin);
     return result;
 }
 
@@ -701,7 +708,11 @@ RecycleBinCleanupResult PreflightRecycleBinCleanup(
         return result;
     }
     if (stop_token.stop_requested()) {
-        SetFailure(result, RecycleBinCleanupStatus::Cancelled, ERROR_CANCELLED, L"Deletion preflight was cancelled.");
+        SetFailure(
+            result,
+            RecycleBinCleanupStatus::Cancelled,
+            ERROR_CANCELLED,
+            Text(TextId::CoreCleanupPreflightCancelled));
         return result;
     }
 
@@ -711,7 +722,7 @@ RecycleBinCleanupResult PreflightRecycleBinCleanup(
             return result;
         }
         result.status = RecycleBinCleanupStatus::ReadyForRecycle;
-        result.message = L"User-confirmed metadata/sample candidate preflight completed; content equality was not verified.";
+        result.message = Text(TextId::CoreCleanupUserCandidatePreflight);
         return result;
     }
 
@@ -726,7 +737,11 @@ RecycleBinCleanupResult PreflightRecycleBinCleanup(
         return result;
     }
     if (stop_token.stop_requested()) {
-        SetFailure(result, RecycleBinCleanupStatus::Cancelled, ERROR_CANCELLED, L"Deletion preflight was cancelled.");
+        SetFailure(
+            result,
+            RecycleBinCleanupStatus::Cancelled,
+            ERROR_CANCELLED,
+            Text(TextId::CoreCleanupPreflightCancelled));
         return result;
     }
 
@@ -738,7 +753,9 @@ RecycleBinCleanupResult PreflightRecycleBinCleanup(
                 result,
                 StatusFromFullHash(full_hash),
                 full_hash.error_code,
-                full_hash.message.empty() ? L"Recomputing the full BLAKE3 hash failed." : full_hash.message);
+                full_hash.message.empty()
+                    ? Text(TextId::CoreCleanupFullHashRecheckFailed)
+                    : full_hash.message);
             return result;
         }
         result.actual_identity = full_hash.final_identity;
@@ -747,7 +764,7 @@ RecycleBinCleanupResult PreflightRecycleBinCleanup(
                 result,
                 RecycleBinCleanupStatus::ChangedSinceVerification,
                 ERROR_FILE_INVALID,
-                L"The file changed or was replaced while its BLAKE3 hash was rechecked.");
+                Text(TextId::CoreCleanupFullHashChanged));
             return result;
         }
         if (full_hash.fingerprint != *item.expected_full_hash) {
@@ -755,7 +772,7 @@ RecycleBinCleanupResult PreflightRecycleBinCleanup(
                 result,
                 RecycleBinCleanupStatus::ContentMismatch,
                 ERROR_INVALID_DATA,
-                L"The file no longer has the BLAKE3 digest that confirmed this duplicate group.");
+                Text(TextId::CoreCleanupFullHashMismatch));
             return result;
         }
     } else if (item.verification == DuplicateVerification::ByteForByte) {
@@ -771,7 +788,9 @@ RecycleBinCleanupResult PreflightRecycleBinCleanup(
                 result,
                 StatusFromByteComparison(comparison),
                 comparison.error_code,
-                comparison.message.empty() ? L"Rechecking the byte-for-byte match failed." : comparison.message);
+                comparison.message.empty()
+                    ? Text(TextId::CoreCleanupByteRecheckFailed)
+                    : comparison.message);
             return result;
         }
         result.actual_identity = comparison.first_final_identity;
@@ -781,13 +800,13 @@ RecycleBinCleanupResult PreflightRecycleBinCleanup(
                 result,
                 RecycleBinCleanupStatus::ContentMismatch,
                 ERROR_INVALID_DATA,
-                L"The selected file no longer matches the retained file byte-for-byte.");
+                Text(TextId::CoreCleanupByteMismatch));
             return result;
         }
     }
 
     result.status = RecycleBinCleanupStatus::ReadyForRecycle;
-    result.message = L"Deletion preflight completed; no Shell operation has been requested.";
+    result.message = Text(TextId::CoreCleanupPreflightCompleted);
     return result;
 }
 
@@ -796,7 +815,7 @@ RecycleBinAuditPathResult GetDefaultRecycleBinAuditLogPath() {
     const ScopedComInitialization com(COINIT_MULTITHREADED);
     if (FAILED(com.result())) {
         result.error = com.result();
-        result.message = L"Could not initialize COM while locating the LocalAppData audit directory.";
+        result.message = Text(TextId::CoreCleanupLocalAppDataFailed);
         return result;
     }
 
@@ -808,7 +827,7 @@ RecycleBinAuditPathResult GetDefaultRecycleBinAuditLogPath() {
         &local_app_data);
     if (FAILED(folder_result) || local_app_data == nullptr) {
         result.error = folder_result;
-        result.message = L"Could not locate the per-user LocalAppData directory for the recycle audit log.";
+        result.message = Text(TextId::CoreCleanupLocalAppDataMissing);
         return result;
     }
     const std::filesystem::path directory = std::filesystem::path(local_app_data) / L"EveryTwins" / L"audit";
@@ -818,7 +837,7 @@ RecycleBinAuditPathResult GetDefaultRecycleBinAuditLogPath() {
     std::filesystem::create_directories(directory, error);
     if (error) {
         result.error = HRESULT_FROM_WIN32(error.value());
-        result.message = L"Could not create the per-user recycle audit directory.";
+        result.message = Text(TextId::CoreCleanupAuditDirectoryPerUserFailed);
         return result;
     }
     result.succeeded = true;
@@ -864,13 +883,13 @@ bool AppendRecycleBinAuditRecord(
 
     std::ofstream output(audit_log_path, std::ios::binary | std::ios::app);
     if (!output) {
-        error_message = L"Could not append the recycle audit record.";
+        error_message = Text(TextId::CoreCleanupAuditAppendFailed);
         return false;
     }
     output << line.str();
     output.flush();
     if (!output) {
-        error_message = L"Writing the recycle audit record failed.";
+        error_message = Text(TextId::CoreCleanupAuditWriteFailed);
         return false;
     }
     return true;
@@ -904,7 +923,8 @@ RecycleBinCleanupResult ExecuteRecycleBinCleanup(
     } else if (!result.Recycled()) {
         SetFailure(result, RecycleBinCleanupStatus::AuditFailure, ERROR_WRITE_FAULT, std::move(audit_error));
     } else {
-        result.message += L" The recycle audit result could not be appended.";
+        result.message += L" ";
+        result.message += Text(TextId::CoreCleanupAuditAppendResultFailed);
     }
     return result;
 }

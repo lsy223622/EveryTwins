@@ -1,5 +1,6 @@
 #include "everytwins/everything_client.h"
 #include "everytwins/candidate_scope.h"
+#include "everytwins/localization.h"
 
 // The official SDK3 source is compiled into this executable. Defining the
 // import macro empty here gives this translation unit ordinary declarations
@@ -55,25 +56,25 @@ DWORD ProbeNamedPipeAccess(const wchar_t* instance_name) {
 std::wstring DescribeSdkError(const DWORD error) {
     switch (error) {
     case EVERYTHING3_OK:
-        return L"No SDK error was reported.";
+        return Text(TextId::CoreSdkNoError);
     case EVERYTHING3_ERROR_OUT_OF_MEMORY:
-        return L"The Everything 1.5 SDK could not allocate memory.";
+        return Text(TextId::CoreSdkOutOfMemory);
     case EVERYTHING3_ERROR_IPC_PIPE_NOT_FOUND:
-        return L"The Everything 1.5 IPC named-pipe server was not found.";
+        return Text(TextId::CoreSdkNotFound);
     case EVERYTHING3_ERROR_DISCONNECTED:
-        return L"The Everything 1.5 IPC connection was disconnected.";
+        return Text(TextId::CoreSdkDisconnected);
     case EVERYTHING3_ERROR_INVALID_PARAMETER:
-        return L"The Everything 1.5 SDK received an invalid parameter.";
+        return Text(TextId::CoreSdkInvalidParameter);
     case EVERYTHING3_ERROR_BAD_REQUEST:
-        return L"The Everything 1.5 server rejected the request.";
+        return Text(TextId::CoreSdkRejected);
     case EVERYTHING3_ERROR_CANCELLED:
-        return L"The Everything 1.5 request was cancelled.";
+        return Text(TextId::CoreSdkCancelled);
     case EVERYTHING3_ERROR_SERVER:
-        return L"The Everything 1.5 server reported an internal error.";
+        return Text(TextId::CoreSdkInternalError);
     case EVERYTHING3_ERROR_BAD_RESPONSE:
-        return L"The Everything 1.5 server returned an invalid response.";
+        return Text(TextId::CoreSdkInvalidResponse);
     default:
-        return L"The Everything 1.5 SDK returned error " + std::to_wstring(error) + L".";
+        return FormatText(TextId::CoreSdkErrorTemplate, {std::to_wstring(error)});
     }
 }
 
@@ -232,13 +233,13 @@ bool ConfigureSearch(
         return false;
     };
 
-    if (!(require(Everything3_SetSearchTextW(search_state, expression.c_str()), L"search text") &&
-          require(Everything3_SetSearchSort(search_state, EVERYTHING3_PROPERTY_ID_SIZE, ascending), L"size sort") &&
-          require(Everything3_AddSearchPropertyRequest(search_state, EVERYTHING3_PROPERTY_ID_PATH), L"path property") &&
-          require(Everything3_AddSearchPropertyRequest(search_state, EVERYTHING3_PROPERTY_ID_NAME), L"name property") &&
-          require(Everything3_AddSearchPropertyRequest(search_state, EVERYTHING3_PROPERTY_ID_SIZE), L"size property") &&
-          require(Everything3_AddSearchPropertyRequest(search_state, EVERYTHING3_PROPERTY_ID_DATE_MODIFIED), L"modified-time property") &&
-          require(Everything3_AddSearchPropertyRequest(search_state, EVERYTHING3_PROPERTY_ID_ATTRIBUTES), L"attributes property"))) {
+    if (!(require(Everything3_SetSearchTextW(search_state, expression.c_str()), Text(TextId::CoreEverythingSearchText)) &&
+          require(Everything3_SetSearchSort(search_state, EVERYTHING3_PROPERTY_ID_SIZE, ascending), Text(TextId::CoreEverythingSizeSort)) &&
+          require(Everything3_AddSearchPropertyRequest(search_state, EVERYTHING3_PROPERTY_ID_PATH), Text(TextId::CoreEverythingPathProperty)) &&
+          require(Everything3_AddSearchPropertyRequest(search_state, EVERYTHING3_PROPERTY_ID_NAME), Text(TextId::CoreEverythingNameProperty)) &&
+          require(Everything3_AddSearchPropertyRequest(search_state, EVERYTHING3_PROPERTY_ID_SIZE), Text(TextId::CoreEverythingSizeProperty)) &&
+          require(Everything3_AddSearchPropertyRequest(search_state, EVERYTHING3_PROPERTY_ID_DATE_MODIFIED), Text(TextId::CoreEverythingModifiedProperty)) &&
+          require(Everything3_AddSearchPropertyRequest(search_state, EVERYTHING3_PROPERTY_ID_ATTRIBUTES), Text(TextId::CoreEverythingAttributesProperty)))) {
         return false;
     }
 
@@ -265,18 +266,19 @@ bool HasExpectedSizeSort(
 
 std::wstring DescribeResultListSort(const EVERYTHING3_RESULT_LIST* result_list) {
     if (result_list == nullptr) {
-        return L"no result list";
+        return Text(TextId::CoreEverythingNoResultList);
     }
 
     const std::size_t sort_count = Everything3_GetResultListSortCount(result_list);
     if (sort_count == 0U) {
-        return L"no sort";
+        return Text(TextId::CoreEverythingNoSort);
     }
 
     const DWORD property_id = Everything3_GetResultListSortPropertyId(result_list, 0U);
     const bool ascending = Everything3_GetResultListSortAscending(result_list, 0U) != FALSE;
-    return L"property " + std::to_wstring(property_id) +
-           (ascending ? L" ascending" : L" descending");
+    return FormatText(
+        TextId::CoreEverythingPropertySortTemplate,
+        {std::to_wstring(property_id), Text(ascending ? TextId::CoreEverythingAscending : TextId::CoreEverythingDescending)});
 }
 
 } // namespace
@@ -342,20 +344,21 @@ bool EverythingClient::Connect(
                 error,
                 EverythingErrorCode::IpcUnavailable,
                 ERROR_ACCESS_DENIED,
-                std::wstring(L"Access to the Everything 1.5 named-pipe instance '") +
-                    (denied_attempt->empty() ? std::wstring(L"default") : *denied_attempt) +
-                    L"' was denied. Run Everything and EveryTwins under the same Windows user account and privilege level.");
+                FormatText(
+                    TextId::CoreEverythingAccessDeniedTemplate,
+                    {denied_attempt->empty() ? Text(TextId::CoreEverythingDefaultInstance) : *denied_attempt,
+                     Text(TextId::CoreEverythingSameUserHint)}));
             return false;
         }
         SetError(
             error,
             EverythingErrorCode::IpcUnavailable,
             last_error,
-            DescribeSdkError(last_error) +
+            DescribeSdkError(last_error) + L" " +
                 (using_default_instance_names
-                     ? L" Tried the default and 1.5a instances."
-                     : L" Tried the configured Everything 1.5 instance names.") +
-                L" Ensure Everything and EveryTwins run under the same Windows user account and privilege level.");
+                     ? Text(TextId::CoreEverythingAttemptedDefaultInstances)
+                     : Text(TextId::CoreEverythingAttemptedConfiguredInstances)) + L" " +
+                Text(TextId::CoreEverythingSameUserHint));
         return false;
     }
 
@@ -378,7 +381,7 @@ bool EverythingClient::Connect(
             error,
             EverythingErrorCode::VersionTooOld,
             EVERYTHING3_OK,
-            L"Everything 1.5 or newer is required; detected " + detected.version.ToString() + L".");
+            FormatText(TextId::CoreEverythingVersionRequiredTemplate, {detected.version.ToString()}));
         return false;
     }
 
@@ -447,7 +450,7 @@ bool EverythingClient::EnumerateSizeDuplicateCandidates(
     QueryStatistics& statistics,
     EverythingError& error) {
     if (!on_candidate) {
-        SetError(error, EverythingErrorCode::InvalidOptions, EVERYTHING3_OK, L"A candidate callback is required.");
+        SetError(error, EverythingErrorCode::InvalidOptions, EVERYTHING3_OK, Text(TextId::CoreEverythingCallbackRequired));
         return false;
     }
     if (!capabilities_.has_value()) {
@@ -464,7 +467,7 @@ bool EverythingClient::EnumerateSizeDuplicateCandidates(
     std::scoped_lock lock(EverythingSdkMutex());
     auto* client = static_cast<EVERYTHING3_CLIENT*>(client_);
     if (client == nullptr) {
-        SetError(error, EverythingErrorCode::IpcUnavailable, EVERYTHING3_ERROR_DISCONNECTED, L"The Everything 1.5 IPC client is disconnected.");
+        SetError(error, EverythingErrorCode::IpcUnavailable, EVERYTHING3_ERROR_DISCONNECTED, Text(TextId::CoreEverythingDisconnected));
         return false;
     }
 
@@ -479,7 +482,7 @@ bool EverythingClient::EnumerateSizeDuplicateCandidates(
             error,
             EverythingErrorCode::QueryFailed,
             sdk_error,
-            L"Configuring the Everything search request failed at " + configure_failed_step + L": " + DescribeSdkError(sdk_error));
+            FormatText(TextId::CoreEverythingConfigureFailedTemplate, {configure_failed_step, DescribeSdkError(sdk_error)}));
         return false;
     }
 
@@ -497,7 +500,7 @@ bool EverythingClient::EnumerateSizeDuplicateCandidates(
                 error,
                 EverythingErrorCode::QueryFailed,
                 sdk_error,
-                L"Executing the Everything search request failed: " + DescribeSdkError(sdk_error));
+                FormatText(TextId::CoreEverythingExecuteFailedTemplate, {DescribeSdkError(sdk_error)}));
             return false;
         }
 
@@ -510,11 +513,12 @@ bool EverythingClient::EnumerateSizeDuplicateCandidates(
             const std::wstring actual_sort = DescribeResultListSort(result_list);
             Everything3_DestroyResultList(result_list);
             Everything3_DestroySearchState(search_state);
-            std::wstring message = L"Everything returned an unexpected result sort; expected Size ";
-            message += options.scan_order == ScanOrder::SizeAscending ? L"ascending" : L"descending";
-            message += L", got ";
-            message += actual_sort;
-            message += L".";
+            const std::wstring message = FormatText(
+                TextId::CoreEverythingUnexpectedSortTemplate,
+                {options.scan_order == ScanOrder::SizeAscending
+                     ? Text(TextId::CoreEverythingAscending)
+                     : Text(TextId::CoreEverythingDescending),
+                 actual_sort});
             SetError(
                 error,
                 EverythingErrorCode::QueryFailed,
@@ -528,14 +532,14 @@ bool EverythingClient::EnumerateSizeDuplicateCandidates(
         } else if (result_count != expected_result_count || viewport_offset != next_offset) {
             Everything3_DestroyResultList(result_list);
             Everything3_DestroySearchState(search_state);
-            SetError(error, EverythingErrorCode::QuerySnapshotChanged, EVERYTHING3_OK, L"Everything changed the candidate result list during paged retrieval; scan again for a fresh snapshot.");
+            SetError(error, EverythingErrorCode::QuerySnapshotChanged, EVERYTHING3_OK, Text(TextId::CoreEverythingSnapshotChanged));
             return false;
         }
 
         if (viewport_count == 0U && next_offset < expected_result_count) {
             Everything3_DestroyResultList(result_list);
             Everything3_DestroySearchState(search_state);
-            SetError(error, EverythingErrorCode::QueryFailed, EVERYTHING3_OK, L"Everything returned an empty candidate viewport before the snapshot was complete.");
+            SetError(error, EverythingErrorCode::QueryFailed, EVERYTHING3_OK, Text(TextId::CoreEverythingEmptyViewport));
             return false;
         }
 
@@ -596,7 +600,7 @@ bool EverythingClient::EnumerateSizeDuplicateCandidates(
 
         if (Everything3_IsResultListChange(client) != FALSE) {
             Everything3_DestroySearchState(search_state);
-            SetError(error, EverythingErrorCode::QuerySnapshotChanged, EVERYTHING3_OK, L"Everything changed the candidate result list during paged retrieval; scan again for a fresh snapshot.");
+            SetError(error, EverythingErrorCode::QuerySnapshotChanged, EVERYTHING3_OK, Text(TextId::CoreEverythingSnapshotChanged));
             return false;
         }
         const DWORD change_error = Everything3_GetLastError();

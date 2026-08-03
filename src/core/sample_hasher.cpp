@@ -1,4 +1,5 @@
 #include "everytwins/sample_hasher.h"
+#include "everytwins/localization.h"
 
 #include "blake3_context.h"
 #include "file_identity_internal.h"
@@ -43,16 +44,16 @@ SampleHashStatus StatusForFileError(const DWORD error_code) {
 
 void SetFileError(SampleHashResult& result, const DWORD error_code, const wchar_t* operation) {
     const SampleHashStatus status = StatusForFileError(error_code);
-    const std::wstring prefix = status == SampleHashStatus::AccessDenied
-        ? L"Access was denied while "
+    const TextId message_id = status == SampleHashStatus::AccessDenied
+        ? TextId::CoreWin32AccessDeniedTemplate
         : status == SampleHashStatus::Unavailable
-            ? L"The candidate became unavailable while "
-            : L"I/O failed while ";
+            ? TextId::CoreWin32UnavailableTemplate
+            : TextId::CoreWin32IoTemplate;
     SetFailure(
         result,
         status,
         error_code,
-        prefix + operation + L". Win32 error " + std::to_wstring(error_code) + L".");
+        FormatText(message_id, {operation, std::to_wstring(error_code)}));
 }
 
 class ScopedHandle final {
@@ -140,37 +141,37 @@ bool ReadAndHashSegment(
     std::vector<std::uint8_t>& buffer,
     SampleHashResult& result) {
     if (stop_token.stop_requested()) {
-        SetFailure(result, SampleHashStatus::Cancelled, ERROR_CANCELLED, L"Sample hashing was cancelled.");
+        SetFailure(result, SampleHashStatus::Cancelled, ERROR_CANCELLED, Text(TextId::CoreSampleCancelled));
         return false;
     }
 
     if (segment.offset > static_cast<std::uint64_t>(std::numeric_limits<LONGLONG>::max())) {
-        SetFailure(result, SampleHashStatus::IoError, ERROR_INVALID_PARAMETER, L"The sample offset is too large for Windows file I/O.");
+        SetFailure(result, SampleHashStatus::IoError, ERROR_INVALID_PARAMETER, Text(TextId::CoreSampleOffsetTooLarge));
         return false;
     }
 
     LARGE_INTEGER offset{};
     offset.QuadPart = static_cast<LONGLONG>(segment.offset);
     if (!::SetFilePointerEx(file, offset, nullptr, FILE_BEGIN)) {
-        SetFileError(result, ::GetLastError(), L"seeking to a sample region");
+        SetFileError(result, ::GetLastError(), Text(TextId::CoreSampleSeekRegion));
         return false;
     }
 
     std::uint64_t remaining = segment.byte_count;
     while (remaining != 0U) {
         if (stop_token.stop_requested()) {
-            SetFailure(result, SampleHashStatus::Cancelled, ERROR_CANCELLED, L"Sample hashing was cancelled.");
+            SetFailure(result, SampleHashStatus::Cancelled, ERROR_CANCELLED, Text(TextId::CoreSampleCancelled));
             return false;
         }
 
         const DWORD request = static_cast<DWORD>(std::min<std::uint64_t>(remaining, buffer.size()));
         DWORD bytes_read{};
         if (!::ReadFile(file, buffer.data(), request, &bytes_read, nullptr)) {
-            SetFileError(result, ::GetLastError(), L"reading a sample region");
+            SetFileError(result, ::GetLastError(), Text(TextId::CoreSampleReadRegion));
             return false;
         }
         if (bytes_read == 0U) {
-            SetFailure(result, SampleHashStatus::ChangedDuringScan, ERROR_HANDLE_EOF, L"The candidate ended before its sample was read.");
+            SetFailure(result, SampleHashStatus::ChangedDuringScan, ERROR_HANDLE_EOF, Text(TextId::CoreSampleEnded));
             return false;
         }
         hash.Add(buffer.data(), bytes_read);
@@ -222,7 +223,7 @@ SampleHashResult SampleHasher::HashInternal(
     SampleHashResult result{};
     if (path.empty() || options_.sample_bytes == 0U ||
         options_.sample_bytes > kMaximumSampleBytes) {
-        SetFailure(result, SampleHashStatus::InvalidOptions, ERROR_INVALID_PARAMETER, L"Invalid sample-hash options or candidate path.");
+        SetFailure(result, SampleHashStatus::InvalidOptions, ERROR_INVALID_PARAMETER, Text(TextId::CoreSampleInvalidOptions));
         return result;
     }
 
@@ -233,7 +234,7 @@ SampleHashResult SampleHasher::HashInternal(
     const std::uint64_t full_read_threshold = options_.full_read_threshold_override.value_or(
         StorageClassifier::FullReadThreshold(storage_class));
     if (full_read_threshold < minimum_threshold) {
-        SetFailure(result, SampleHashStatus::InvalidOptions, ERROR_INVALID_PARAMETER, L"The full-read threshold must fit all five sample windows.");
+        SetFailure(result, SampleHashStatus::InvalidOptions, ERROR_INVALID_PARAMETER, Text(TextId::CoreSampleThresholdInvalid));
         return result;
     }
     result.coverage = expected_size <= full_read_threshold
@@ -241,7 +242,7 @@ SampleHashResult SampleHasher::HashInternal(
         : HashCoverage::Sampled;
 
     if (stop_token.stop_requested()) {
-        SetFailure(result, SampleHashStatus::Cancelled, ERROR_CANCELLED, L"Sample hashing was cancelled.");
+        SetFailure(result, SampleHashStatus::Cancelled, ERROR_CANCELLED, Text(TextId::CoreSampleCancelled));
         return result;
     }
 
@@ -257,7 +258,7 @@ SampleHashResult SampleHasher::HashInternal(
         FILE_ATTRIBUTE_NORMAL | scan_hint | FILE_FLAG_OPEN_REPARSE_POINT,
         nullptr);
     if (opened_file == INVALID_HANDLE_VALUE) {
-        SetFileError(result, ::GetLastError(), L"opening the candidate");
+        SetFileError(result, ::GetLastError(), Text(TextId::CoreSampleOpenCandidate));
         return result;
     }
     const ScopedHandle file(opened_file);
@@ -265,20 +266,24 @@ SampleHashResult SampleHasher::HashInternal(
     DWORD identity_error{};
     const FileIdentityReadStatus initial_status = ReadFileIdentity(file.get(), result.initial_identity, identity_error);
     if (initial_status == FileIdentityReadStatus::Unsupported) {
-        SetFailure(result, SampleHashStatus::UnsupportedFile, identity_error, L"The candidate is a directory or reparse point.");
+        SetFailure(
+            result,
+            SampleHashStatus::UnsupportedFile,
+            identity_error,
+            FormatText(TextId::CoreCandidateDirectoryTemplate, {Text(TextId::CoreSampleOpenCandidate)}));
         return result;
     }
     if (initial_status == FileIdentityReadStatus::Failed) {
-        SetFileError(result, identity_error, L"reading the candidate identity");
+        SetFileError(result, identity_error, Text(TextId::CoreSampleReadIdentity));
         return result;
     }
     if (result.initial_identity.size != expected_size) {
-        SetFailure(result, SampleHashStatus::ChangedDuringScan, ERROR_FILE_INVALID, L"The candidate size changed before hashing started.");
+        SetFailure(result, SampleHashStatus::ChangedDuringScan, ERROR_FILE_INVALID, Text(TextId::CoreFullChangedBeforeHash));
         return result;
     }
     if (expected_modified_time != nullptr &&
         !IsSameFileTime(result.initial_identity.modified_time, *expected_modified_time)) {
-        SetFailure(result, SampleHashStatus::ChangedDuringScan, ERROR_FILE_INVALID, L"The candidate modification time changed before hashing started.");
+        SetFailure(result, SampleHashStatus::ChangedDuringScan, ERROR_FILE_INVALID, Text(TextId::CoreFullModifiedBeforeHash));
         return result;
     }
 
@@ -287,7 +292,7 @@ SampleHashResult SampleHasher::HashInternal(
     try {
         buffer.resize(options_.sample_bytes);
     } catch (...) {
-        SetFailure(result, SampleHashStatus::IoError, ERROR_NOT_ENOUGH_MEMORY, L"Could not allocate the sample buffer.");
+        SetFailure(result, SampleHashStatus::IoError, ERROR_NOT_ENOUGH_MEMORY, Text(TextId::CoreSampleAllocateBuffer));
         return result;
     }
 
@@ -312,15 +317,19 @@ SampleHashResult SampleHasher::HashInternal(
     DWORD final_identity_error{};
     const FileIdentityReadStatus final_status = ReadFileIdentity(file.get(), result.final_identity, final_identity_error);
     if (final_status == FileIdentityReadStatus::Unsupported) {
-        SetFailure(result, SampleHashStatus::UnsupportedFile, final_identity_error, L"The candidate became a directory or reparse point during hashing.");
+        SetFailure(
+            result,
+            SampleHashStatus::UnsupportedFile,
+            final_identity_error,
+            FormatText(TextId::CoreCandidateDirectoryTemplate, {Text(TextId::CoreSampleRecheckIdentity)}));
         return result;
     }
     if (final_status == FileIdentityReadStatus::Failed) {
-        SetFileError(result, final_identity_error, L"rechecking the candidate identity");
+        SetFileError(result, final_identity_error, Text(TextId::CoreSampleRecheckIdentity));
         return result;
     }
     if (!result.initial_identity.IsSameFileVersion(result.final_identity)) {
-        SetFailure(result, SampleHashStatus::ChangedDuringScan, ERROR_FILE_INVALID, L"The candidate changed during hashing.");
+        SetFailure(result, SampleHashStatus::ChangedDuringScan, ERROR_FILE_INVALID, Text(TextId::CoreSampleChangedDuring));
         return result;
     }
 

@@ -1,4 +1,5 @@
 #include "everytwins/size_candidate_group.h"
+#include "everytwins/localization.h"
 
 #include <algorithm>
 #include <atomic>
@@ -44,7 +45,7 @@ bool WriteMetadata(std::ostream& stream, const FileMetadata& metadata, GroupingE
         SetError(
             error,
             GroupingErrorCode::TemporaryStorageFailure,
-            L"Cannot spool an empty or overlong candidate path.");
+            Text(TextId::CoreGroupingEmptyPath));
         return false;
     }
 
@@ -56,14 +57,14 @@ bool WriteMetadata(std::ostream& stream, const FileMetadata& metadata, GroupingE
         !WriteValue(stream, metadata.attributes) ||
         !WriteValue(stream, query_sequence) ||
         !WriteValue(stream, path_length)) {
-        SetError(error, GroupingErrorCode::TemporaryStorageFailure, L"Could not write candidate metadata to temporary storage.");
+        SetError(error, GroupingErrorCode::TemporaryStorageFailure, Text(TextId::CoreGroupingWriteMetadataFailed));
         return false;
     }
 
     const auto byte_count = static_cast<std::streamsize>(path.size() * sizeof(wchar_t));
     stream.write(reinterpret_cast<const char*>(path.data()), byte_count);
     if (!stream) {
-        SetError(error, GroupingErrorCode::TemporaryStorageFailure, L"Could not write a candidate path to temporary storage.");
+        SetError(error, GroupingErrorCode::TemporaryStorageFailure, Text(TextId::CoreGroupingWritePathFailed));
         return false;
     }
     return true;
@@ -78,13 +79,13 @@ bool ReadMetadata(std::istream& stream, FileMetadata& metadata, GroupingError& e
         !ReadValue(stream, metadata.attributes) ||
         !ReadValue(stream, query_sequence) ||
         !ReadValue(stream, path_length)) {
-        SetError(error, GroupingErrorCode::TemporaryStorageCorrupt, L"Temporary group metadata ended unexpectedly.");
+        SetError(error, GroupingErrorCode::TemporaryStorageCorrupt, Text(TextId::CoreGroupingUnexpectedEnd));
         return false;
     }
 
     if (path_length == 0U || path_length > kMaximumSerializedPathCharacters ||
         query_sequence > std::numeric_limits<std::size_t>::max()) {
-        SetError(error, GroupingErrorCode::TemporaryStorageCorrupt, L"Temporary group metadata contains an invalid record.");
+        SetError(error, GroupingErrorCode::TemporaryStorageCorrupt, Text(TextId::CoreGroupingInvalidRecord));
         return false;
     }
 
@@ -92,7 +93,7 @@ bool ReadMetadata(std::istream& stream, FileMetadata& metadata, GroupingError& e
     const auto byte_count = static_cast<std::streamsize>(path.size() * sizeof(wchar_t));
     stream.read(reinterpret_cast<char*>(path.data()), byte_count);
     if (!stream) {
-        SetError(error, GroupingErrorCode::TemporaryStorageCorrupt, L"Temporary group metadata contains a truncated path.");
+        SetError(error, GroupingErrorCode::TemporaryStorageCorrupt, Text(TextId::CoreGroupingTruncatedPath));
         return false;
     }
 
@@ -194,7 +195,7 @@ std::shared_ptr<SessionTemporaryStorage> SessionTemporaryStorage::Create(
     if (base.empty()) {
         base = std::filesystem::temp_directory_path(filesystem_error);
         if (filesystem_error) {
-            SetError(error, GroupingErrorCode::TemporaryStorageUnavailable, L"The Windows temporary directory is unavailable.");
+            SetError(error, GroupingErrorCode::TemporaryStorageUnavailable, Text(TextId::CoreGroupingTempDirectoryUnavailable));
             return nullptr;
         }
     }
@@ -202,7 +203,7 @@ std::shared_ptr<SessionTemporaryStorage> SessionTemporaryStorage::Create(
 
     std::filesystem::create_directories(base, filesystem_error);
     if (filesystem_error) {
-        SetError(error, GroupingErrorCode::TemporaryStorageUnavailable, L"Could not create the EveryTwins temporary-storage directory.");
+        SetError(error, GroupingErrorCode::TemporaryStorageUnavailable, Text(TextId::CoreGroupingCreateTempDirectoryFailed));
         return nullptr;
     }
 
@@ -219,12 +220,12 @@ std::shared_ptr<SessionTemporaryStorage> SessionTemporaryStorage::Create(
             return std::shared_ptr<SessionTemporaryStorage>(new SessionTemporaryStorage(session_directory));
         }
         if (filesystem_error && filesystem_error != std::errc::file_exists) {
-            SetError(error, GroupingErrorCode::TemporaryStorageUnavailable, L"Could not create a session temporary-storage directory.");
+            SetError(error, GroupingErrorCode::TemporaryStorageUnavailable, Text(TextId::CoreGroupingCreateSessionDirectoryFailed));
             return nullptr;
         }
     }
 
-    SetError(error, GroupingErrorCode::TemporaryStorageUnavailable, L"Could not allocate a unique session temporary-storage directory.");
+    SetError(error, GroupingErrorCode::TemporaryStorageUnavailable, Text(TextId::CoreGroupingUniqueDirectoryFailed));
     return nullptr;
 }
 
@@ -245,7 +246,7 @@ public:
         GroupingError& error)
         : session_(std::move(session)), path_(std::move(path)), group_size_(group_size), stream_(path_, std::ios::binary | std::ios::trunc) {
         if (!stream_) {
-            SetError(error, GroupingErrorCode::TemporaryStorageFailure, L"Could not open a temporary size-group file.");
+            SetError(error, GroupingErrorCode::TemporaryStorageFailure, Text(TextId::CoreGroupingOpenFileFailed));
             return;
         }
         const std::uint64_t empty_count{};
@@ -253,7 +254,7 @@ public:
             !WriteValue(stream_, kSpoolVersion) ||
             !WriteValue(stream_, group_size_) ||
             !WriteValue(stream_, empty_count)) {
-            SetError(error, GroupingErrorCode::TemporaryStorageFailure, L"Could not initialize a temporary size-group file.");
+            SetError(error, GroupingErrorCode::TemporaryStorageFailure, Text(TextId::CoreGroupingInitializeFileFailed));
         }
     }
 
@@ -271,14 +272,14 @@ public:
 
     [[nodiscard]] bool Append(const FileMetadata& metadata, GroupingError& error) {
         if (!stream_) {
-            SetError(error, GroupingErrorCode::TemporaryStorageFailure, L"The temporary size-group file is not writable.");
+            SetError(error, GroupingErrorCode::TemporaryStorageFailure, Text(TextId::CoreGroupingNotWritable));
             return false;
         }
         if (!WriteMetadata(stream_, metadata, error)) {
             return false;
         }
         if (entry_count_ == std::numeric_limits<std::uint64_t>::max()) {
-            SetError(error, GroupingErrorCode::TemporaryStorageFailure, L"Temporary size-group entry count overflowed.");
+            SetError(error, GroupingErrorCode::TemporaryStorageFailure, Text(TextId::CoreGroupingEntryCountOverflow));
             return false;
         }
         ++entry_count_;
@@ -287,18 +288,18 @@ public:
 
     [[nodiscard]] std::shared_ptr<SpilledGroupData> Finish(GroupingError& error) {
         if (!stream_) {
-            SetError(error, GroupingErrorCode::TemporaryStorageFailure, L"The temporary size-group file is not writable.");
+            SetError(error, GroupingErrorCode::TemporaryStorageFailure, Text(TextId::CoreGroupingNotWritable));
             return nullptr;
         }
 
         stream_.seekp(kSpoolEntryCountOffset);
         if (!WriteValue(stream_, entry_count_)) {
-            SetError(error, GroupingErrorCode::TemporaryStorageFailure, L"Could not finalize temporary size-group metadata.");
+            SetError(error, GroupingErrorCode::TemporaryStorageFailure, Text(TextId::CoreGroupingFinalizeFailed));
             return nullptr;
         }
         stream_.flush();
         if (!stream_) {
-            SetError(error, GroupingErrorCode::TemporaryStorageFailure, L"Could not flush temporary size-group metadata.");
+            SetError(error, GroupingErrorCode::TemporaryStorageFailure, Text(TextId::CoreGroupingFlushFailed));
             return nullptr;
         }
         stream_.close();
@@ -345,7 +346,7 @@ bool SizeCandidateGroup::is_spilled() const noexcept {
 bool SizeCandidateGroup::ForEachFile(const CandidateCallback& on_file, GroupingError& error) const {
     error = {};
     if (!on_file) {
-        SetError(error, GroupingErrorCode::InvalidOptions, L"A size-group file callback is required.");
+        SetError(error, GroupingErrorCode::InvalidOptions, Text(TextId::CoreGroupingCallbackRequired));
         return false;
     }
 
@@ -360,7 +361,7 @@ bool SizeCandidateGroup::ForEachFile(const CandidateCallback& on_file, GroupingE
 
     std::ifstream stream(spilled_data_->path, std::ios::binary);
     if (!stream) {
-        SetError(error, GroupingErrorCode::TemporaryStorageCorrupt, L"Could not reopen temporary size-group metadata.");
+        SetError(error, GroupingErrorCode::TemporaryStorageCorrupt, Text(TextId::CoreGroupingReopenFailed));
         return false;
     }
 
@@ -373,7 +374,7 @@ bool SizeCandidateGroup::ForEachFile(const CandidateCallback& on_file, GroupingE
         !ReadValue(stream, stored_size) ||
         !ReadValue(stream, stored_count) ||
         magic != kSpoolMagic || version != kSpoolVersion || stored_size != size_ || stored_count != file_count_) {
-        SetError(error, GroupingErrorCode::TemporaryStorageCorrupt, L"Temporary size-group metadata has an invalid header.");
+        SetError(error, GroupingErrorCode::TemporaryStorageCorrupt, Text(TextId::CoreGroupingInvalidHeader));
         return false;
     }
 
@@ -383,7 +384,7 @@ bool SizeCandidateGroup::ForEachFile(const CandidateCallback& on_file, GroupingE
             return false;
         }
         if (metadata.size != size_) {
-            SetError(error, GroupingErrorCode::TemporaryStorageCorrupt, L"Temporary size-group metadata contains a mismatched file size.");
+            SetError(error, GroupingErrorCode::TemporaryStorageCorrupt, Text(TextId::CoreGroupingMismatchedSize));
             return false;
         }
         if (!on_file(metadata)) {
@@ -406,11 +407,11 @@ GroupingOutcome SizeCandidateGroupBuilder::Push(
     GroupingError& error) {
     error = {};
     if (!on_group || options_.max_in_memory_group_entries == 0U) {
-        SetError(error, GroupingErrorCode::InvalidOptions, L"A group callback and a positive in-memory group limit are required.");
+        SetError(error, GroupingErrorCode::InvalidOptions, Text(TextId::CoreGroupingOptionsRequired));
         return GroupingOutcome::Failed;
     }
     if (statistics.received_candidate_count == std::numeric_limits<std::uint64_t>::max()) {
-        SetError(error, GroupingErrorCode::InvalidOptions, L"Candidate count overflowed.");
+        SetError(error, GroupingErrorCode::InvalidOptions, Text(TextId::CoreGroupingCandidateCountOverflow));
         return GroupingOutcome::Failed;
     }
     ++statistics.received_candidate_count;
@@ -425,7 +426,7 @@ GroupingOutcome SizeCandidateGroupBuilder::Push(
     }
 
     if (!IsExpectedOrder(candidate.size)) {
-        SetError(error, GroupingErrorCode::InputOrderViolation, L"Everything candidates were not returned in the requested size order.");
+        SetError(error, GroupingErrorCode::InputOrderViolation, Text(TextId::CoreGroupingInputOrderViolation));
         return GroupingOutcome::Failed;
     }
 
@@ -444,7 +445,7 @@ GroupingOutcome SizeCandidateGroupBuilder::Finish(
     GroupingError& error) {
     error = {};
     if (!on_group || options_.max_in_memory_group_entries == 0U) {
-        SetError(error, GroupingErrorCode::InvalidOptions, L"A group callback and a positive in-memory group limit are required.");
+        SetError(error, GroupingErrorCode::InvalidOptions, Text(TextId::CoreGroupingOptionsRequired));
         return GroupingOutcome::Failed;
     }
     if (!has_current_group_) {
@@ -458,7 +459,7 @@ GroupingOutcome SizeCandidateGroupBuilder::AppendToCurrentGroup(
     GroupingStatistics& statistics,
     GroupingError& error) {
     if (current_group_entry_count_ == std::numeric_limits<std::uint64_t>::max()) {
-        SetError(error, GroupingErrorCode::TemporaryStorageFailure, L"Size-group entry count overflowed.");
+        SetError(error, GroupingErrorCode::TemporaryStorageFailure, Text(TextId::CoreGroupingEntryCountOverflow));
         return GroupingOutcome::Failed;
     }
 
@@ -474,7 +475,7 @@ GroupingOutcome SizeCandidateGroupBuilder::AppendToCurrentGroup(
             static_cast<std::uint64_t>(in_memory_files_.size()));
     } else {
         if (!options_.temporary_storage) {
-            SetError(error, GroupingErrorCode::TemporaryStorageUnavailable, L"A group exceeded the in-memory limit but no temporary storage is available.");
+            SetError(error, GroupingErrorCode::TemporaryStorageUnavailable, Text(TextId::CoreGroupingNoTempStorage));
             return GroupingOutcome::Failed;
         }
 

@@ -3,6 +3,7 @@
 #include "everytwins/recycle_bin_cleanup.h"
 #include "everytwins/physical_space.h"
 #include "everytwins/scan_session.h"
+#include "everytwins/localization.h"
 
 #include <commctrl.h>
 #include <shellapi.h>
@@ -43,7 +44,6 @@ constexpr wchar_t kScanDiagnosticsWindowClassName[] = L"EveryTwins.ScanDiagnosti
 constexpr wchar_t kCleanupSelectionWindowClassName[] = L"EveryTwins.CleanupSelection";
 constexpr wchar_t kCleanupResultsWindowClassName[] = L"EveryTwins.CleanupResults";
 constexpr wchar_t kPreviewPaneWindowClassName[] = L"EveryTwins.PreviewPane";
-constexpr wchar_t kWindowTitle[] = L"EveryTwins";
 constexpr UINT kScanEventMessage = WM_APP + 101U;
 constexpr UINT kRangeEditorResultMessage = WM_APP + 102U;
 constexpr UINT kScanDiagnosticsClosedMessage = WM_APP + 103U;
@@ -137,14 +137,14 @@ struct ResultColumnSpec final {
     int minimum_width_at_96_dpi;
 };
 
-constexpr ResultColumnSpec kResultColumns[] = {
+const ResultColumnSpec kResultColumns[] = {
     {L"", 28},
-    {L"文件名", 220},
-    {L"路径", 360},
-    {L"文件大小", 130},
-    {L"副本", 70},
-    {L"逻辑重复数据", 150},
-    {L"确认方式", 175},
+    {Text(TextId::GuiColumnName), 220},
+    {Text(TextId::GuiColumnPath), 360},
+    {Text(TextId::GuiColumnFileSize), 130},
+    {Text(TextId::GuiColumnCopies), 70},
+    {Text(TextId::GuiColumnLogicalDuplicate), 150},
+    {Text(TextId::GuiColumnVerification), 175},
 };
 
 [[nodiscard]] bool IsTerminalState(const ScanState state) {
@@ -176,7 +176,7 @@ constexpr ResultColumnSpec kResultColumns[] = {
 
 [[nodiscard]] std::optional<std::uint64_t> ParseMinimumSize(std::wstring text) {
     text = Lowercase(Trim(std::move(text)));
-    if (text == L"不限" || text == L"unlimited" || text == L"0") {
+    if (text == Text(TextId::GuiUnlimited) || text == L"unlimited" || text == L"0") {
         return 0U;
     }
 
@@ -213,7 +213,12 @@ constexpr ResultColumnSpec kResultColumns[] = {
 }
 
 [[nodiscard]] std::wstring FormatByteCount(const std::uint64_t bytes) {
-    constexpr std::wstring_view units[] = {L"B", L"KiB", L"MiB", L"GiB", L"TiB"};
+    const std::wstring_view units[] = {
+        Text(TextId::GuiUnitBytes),
+        Text(TextId::GuiUnitKib),
+        Text(TextId::GuiUnitMib),
+        Text(TextId::GuiUnitGib),
+        Text(TextId::GuiUnitTib)};
     long double value = static_cast<long double>(bytes);
     std::size_t unit_index{};
     while (value >= 1024.0L && unit_index + 1U < std::size(units)) {
@@ -362,13 +367,13 @@ struct ResultTotals final {
 
 [[nodiscard]] std::wstring FormatFileTimeForPreview(const FILETIME& file_time) {
     if (file_time.dwLowDateTime == 0U && file_time.dwHighDateTime == 0U) {
-        return L"未知";
+        return Text(TextId::Unknown);
     }
     SYSTEMTIME utc{};
     SYSTEMTIME local{};
     if (FileTimeToSystemTime(&file_time, &utc) == FALSE ||
         SystemTimeToTzSpecificLocalTime(nullptr, &utc, &local) == FALSE) {
-        return L"未知";
+        return Text(TextId::Unknown);
     }
     wchar_t buffer[64]{};
     _snwprintf_s(
@@ -424,7 +429,7 @@ public:
         window_ = CreateWindowExW(
             WS_EX_DLGMODALFRAME | WS_EX_CONTROLPARENT,
             kRangeEditorWindowClassName,
-            L"编辑扫描范围",
+            Text(TextId::GuiRangeEditorTitle),
             WS_CAPTION | WS_SYSMENU | WS_THICKFRAME | WS_CLIPCHILDREN,
             CW_USEDEFAULT,
             CW_USEDEFAULT,
@@ -541,26 +546,26 @@ private:
             return control;
         };
 
-        include_label_ = create(L"STATIC", L"包含目录", SS_LEFT | SS_CENTERIMAGE, 0);
+        include_label_ = create(L"STATIC", Text(TextId::GuiIncludeDirectory), SS_LEFT | SS_CENTERIMAGE, 0);
         include_list_ = create(
             WC_LISTVIEWW,
             L"",
             LVS_REPORT | LVS_SINGLESEL | LVS_SHOWSELALWAYS | LVS_EDITLABELS | LVS_NOCOLUMNHEADER | WS_TABSTOP,
             kRangeIncludeList,
             WS_EX_CLIENTEDGE);
-        include_browse_ = create(L"BUTTON", L"添加…", BS_PUSHBUTTON | WS_TABSTOP, kRangeIncludeBrowse);
-        include_remove_ = create(L"BUTTON", L"移除", BS_PUSHBUTTON | WS_TABSTOP, kRangeIncludeRemove);
-        exclude_label_ = create(L"STATIC", L"排除目录", SS_LEFT | SS_CENTERIMAGE, 0);
+        include_browse_ = create(L"BUTTON", Text(TextId::GuiAdd), BS_PUSHBUTTON | WS_TABSTOP, kRangeIncludeBrowse);
+        include_remove_ = create(L"BUTTON", Text(TextId::GuiRemove), BS_PUSHBUTTON | WS_TABSTOP, kRangeIncludeRemove);
+        exclude_label_ = create(L"STATIC", Text(TextId::GuiExcludeDirectory), SS_LEFT | SS_CENTERIMAGE, 0);
         exclude_list_ = create(
             WC_LISTVIEWW,
             L"",
             LVS_REPORT | LVS_SINGLESEL | LVS_SHOWSELALWAYS | LVS_EDITLABELS | LVS_NOCOLUMNHEADER | WS_TABSTOP,
             kRangeExcludeList,
             WS_EX_CLIENTEDGE);
-        exclude_browse_ = create(L"BUTTON", L"添加…", BS_PUSHBUTTON | WS_TABSTOP, kRangeExcludeBrowse);
-        exclude_remove_ = create(L"BUTTON", L"移除", BS_PUSHBUTTON | WS_TABSTOP, kRangeExcludeRemove);
-        accept_button_ = create(L"BUTTON", L"确定", BS_DEFPUSHBUTTON | WS_TABSTOP, IDOK);
-        cancel_button_ = create(L"BUTTON", L"取消", BS_PUSHBUTTON | WS_TABSTOP, IDCANCEL);
+        exclude_browse_ = create(L"BUTTON", Text(TextId::GuiAdd), BS_PUSHBUTTON | WS_TABSTOP, kRangeExcludeBrowse);
+        exclude_remove_ = create(L"BUTTON", Text(TextId::GuiRemove), BS_PUSHBUTTON | WS_TABSTOP, kRangeExcludeRemove);
+        accept_button_ = create(L"BUTTON", Text(TextId::GuiOk), BS_DEFPUSHBUTTON | WS_TABSTOP, IDOK);
+        cancel_button_ = create(L"BUTTON", Text(TextId::GuiCancel), BS_PUSHBUTTON | WS_TABSTOP, IDCANCEL);
         if (include_label_ == nullptr || include_list_ == nullptr || include_browse_ == nullptr ||
             include_remove_ == nullptr || exclude_label_ == nullptr || exclude_list_ == nullptr ||
             exclude_browse_ == nullptr || exclude_remove_ == nullptr ||
@@ -578,10 +583,10 @@ private:
     void HandleCommand(const int command) {
         switch (command) {
         case kRangeIncludeBrowse:
-            AppendSelectedFolder(include_list_, L"选择要包含的文件夹");
+            AppendSelectedFolder(include_list_, Text(TextId::GuiIncludeFolderDialogTitle));
             return;
         case kRangeExcludeBrowse:
-            AppendSelectedFolder(exclude_list_, L"选择要排除的文件夹");
+            AppendSelectedFolder(exclude_list_, Text(TextId::GuiExcludeFolderDialogTitle));
             return;
         case kRangeIncludeRemove:
             RemoveSelectedPath(include_list_);
@@ -877,7 +882,7 @@ public:
         window_ = CreateWindowExW(
             WS_EX_DLGMODALFRAME,
             kScanDiagnosticsWindowClassName,
-            L"扫描统计与错误",
+            Text(TextId::GuiDiagnosticsTitle),
             WS_CAPTION | WS_SYSMENU | WS_THICKFRAME | WS_CLIPCHILDREN,
             CW_USEDEFAULT,
             CW_USEDEFAULT,
@@ -989,7 +994,7 @@ private:
             return control;
         };
 
-        summary_label_ = create(L"STATIC", L"本次扫描统计", SS_LEFT | SS_CENTERIMAGE, 0);
+        summary_label_ = create(L"STATIC", Text(TextId::GuiDiagnosticsSummaryLabel), SS_LEFT | SS_CENTERIMAGE, 0);
         for (std::size_t index = 0U; index < summary_rows_.size(); ++index) {
             summary_rows_[index] = create(
                 L"STATIC",
@@ -997,14 +1002,18 @@ private:
                 SS_LEFT | SS_CENTERIMAGE | SS_ENDELLIPSIS | SS_NOPREFIX,
                 0);
         }
-        error_label_ = create(L"STATIC", L"错误（保留最近 256 项）", SS_LEFT | SS_CENTERIMAGE, 0);
+        error_label_ = create(
+            L"STATIC",
+            FormatText(TextId::GuiDiagnosticsErrorLabelTemplate, {std::to_wstring(kMaximumDiagnosticErrors)}).c_str(),
+            SS_LEFT | SS_CENTERIMAGE,
+            0);
         errors_list_ = create(
             L"LISTBOX",
             L"",
             LBS_NOINTEGRALHEIGHT | LBS_DISABLENOSCROLL | WS_VSCROLL | WS_TABSTOP,
             kDiagnosticsErrorList,
             WS_EX_CLIENTEDGE);
-        close_button_ = create(L"BUTTON", L"关闭", BS_DEFPUSHBUTTON | WS_TABSTOP, IDOK);
+        close_button_ = create(L"BUTTON", Text(TextId::GuiClose), BS_DEFPUSHBUTTON | WS_TABSTOP, IDOK);
         if (summary_label_ == nullptr || error_label_ == nullptr || errors_list_ == nullptr ||
             close_button_ == nullptr ||
             std::any_of(summary_rows_.begin(), summary_rows_.end(), [](const HWND control) { return control == nullptr; })) {
@@ -1019,8 +1028,8 @@ private:
 
     [[nodiscard]] static std::wstring FormatError(const ScanDiagnosticError& error) {
         return error.path.empty()
-            ? L"会话：" + error.message
-            : error.path.native() + L" — " + error.message;
+            ? FormatText(TextId::GuiSessionErrorTemplate, {error.message})
+            : FormatText(TextId::GuiPathErrorTemplate, {error.path.native(), error.message});
     }
 
     void RefreshSummaryRows() const {
@@ -1039,7 +1048,11 @@ private:
         }
         SendMessageW(errors_list_, LB_RESETCONTENT, 0, 0);
         if (errors_.empty()) {
-            SendMessageW(errors_list_, LB_ADDSTRING, 0, reinterpret_cast<LPARAM>(L"本次没有记录到单文件错误。"));
+            SendMessageW(
+                errors_list_,
+                LB_ADDSTRING,
+                0,
+                reinterpret_cast<LPARAM>(Text(TextId::GuiNoSingleFileErrors)));
             showing_empty_error_message_ = true;
             return;
         }
@@ -1057,30 +1070,45 @@ private:
         skipped = SaturatingAdd(skipped, query.skipped_unsupported_volume_count);
         skipped = SaturatingAdd(skipped, query.skipped_invalid_result_count);
         return {{
-            L"候选：Everything " + std::to_wstring(query.native_result_count) + L" 项；可验证 " +
-                std::to_wstring(query.emitted_candidate_count) + L" 项；跳过 " + std::to_wstring(skipped) + L" 项",
-            L"跳过明细：范围 " + std::to_wstring(query.skipped_outside_scope_count) + L"，根结果 " +
-                std::to_wstring(query.skipped_root_result_count) + L"，重解析点 " +
-                std::to_wstring(query.skipped_reparse_point_count) + L"，不支持卷 " +
-                std::to_wstring(query.skipped_unsupported_volume_count) + L"，无效结果 " +
-                std::to_wstring(query.skipped_invalid_result_count),
-            L"候选组：已开始 " + std::to_wstring(statistics_.candidate_groups_started) + L"，已检查 " +
-                std::to_wstring(statistics_.candidate_groups_completed),
-            L"采样：" + std::to_wstring(statistics_.sample_files_hashed) + L" 个文件，读取 " +
-                FormatByteCount(statistics_.sample_bytes_read) + L"，失败 " +
-                std::to_wstring(statistics_.sample_failures) + L"，淘汰 " +
-                std::to_wstring(statistics_.sample_rejected_candidates),
-            L"完整 BLAKE3：计算 " + std::to_wstring(statistics_.full_hash_files_hashed) + L"，复用 " +
-                std::to_wstring(statistics_.full_hash_reused) + L"，读取 " +
-                FormatByteCount(statistics_.full_hash_bytes_read) + L"，失败 " +
-                std::to_wstring(statistics_.full_hash_failures),
-            L"全字节比对：" + std::to_wstring(statistics_.byte_comparison_attempts) + L" 次，读取 " +
-                FormatByteCount(statistics_.byte_comparison_bytes) + L"，失败 " +
-                std::to_wstring(statistics_.byte_comparison_failures) + L"，不匹配 " +
-                std::to_wstring(statistics_.byte_comparison_rejected_candidates),
-            L"确认：" + std::to_wstring(statistics_.confirmed_duplicate_groups) + L" 组 / " +
-                std::to_wstring(statistics_.confirmed_duplicate_files) + L" 个路径；逻辑重复数据 " +
-                FormatByteCount(statistics_.logical_duplicate_bytes),
+            FormatText(
+                TextId::GuiDiagnosticsCandidatesTemplate,
+                {std::to_wstring(query.native_result_count),
+                 std::to_wstring(query.emitted_candidate_count),
+                 std::to_wstring(skipped)}),
+            FormatText(
+                TextId::GuiDiagnosticsSkippedTemplate,
+                {std::to_wstring(query.skipped_outside_scope_count),
+                 std::to_wstring(query.skipped_root_result_count),
+                 std::to_wstring(query.skipped_reparse_point_count),
+                 std::to_wstring(query.skipped_unsupported_volume_count),
+                 std::to_wstring(query.skipped_invalid_result_count)}),
+            FormatText(
+                TextId::GuiDiagnosticsGroupsTemplate,
+                {std::to_wstring(statistics_.candidate_groups_started),
+                 std::to_wstring(statistics_.candidate_groups_completed)}),
+            FormatText(
+                TextId::GuiDiagnosticsSampleTemplate,
+                {std::to_wstring(statistics_.sample_files_hashed),
+                 FormatByteCount(statistics_.sample_bytes_read),
+                 std::to_wstring(statistics_.sample_failures),
+                 std::to_wstring(statistics_.sample_rejected_candidates)}),
+            FormatText(
+                TextId::GuiDiagnosticsFullHashTemplate,
+                {std::to_wstring(statistics_.full_hash_files_hashed),
+                 std::to_wstring(statistics_.full_hash_reused),
+                 FormatByteCount(statistics_.full_hash_bytes_read),
+                 std::to_wstring(statistics_.full_hash_failures)}),
+            FormatText(
+                TextId::GuiDiagnosticsByteComparisonTemplate,
+                {std::to_wstring(statistics_.byte_comparison_attempts),
+                 FormatByteCount(statistics_.byte_comparison_bytes),
+                 std::to_wstring(statistics_.byte_comparison_failures),
+                 std::to_wstring(statistics_.byte_comparison_rejected_candidates)}),
+            FormatText(
+                TextId::GuiDiagnosticsConfirmedTemplate,
+                {std::to_wstring(statistics_.confirmed_duplicate_groups),
+                 std::to_wstring(statistics_.confirmed_duplicate_files),
+                 FormatByteCount(statistics_.logical_duplicate_bytes)}),
         }};
     }
 
@@ -1215,7 +1243,7 @@ public:
         window_ = CreateWindowExW(
             WS_EX_DLGMODALFRAME,
             kCleanupSelectionWindowClassName,
-            L"清理重复文件",
+            Text(TextId::GuiCleanupSelectionTitle),
             WS_CAPTION | WS_SYSMENU | WS_THICKFRAME | WS_CLIPCHILDREN,
             CW_USEDEFAULT,
             CW_USEDEFAULT,
@@ -1336,7 +1364,7 @@ private:
 
         instruction_ = create(
             L"STATIC",
-            L"勾选要移至回收站的路径；至少保留一个未勾选路径。每项在移动前按当前验证方式检查。",
+            Text(TextId::GuiCleanupSelectionInstruction),
             SS_LEFT | SS_CENTERIMAGE | SS_ENDELLIPSIS | SS_NOPREFIX,
             0);
         verification_ = create(
@@ -1350,8 +1378,8 @@ private:
             LVS_REPORT | LVS_SHOWSELALWAYS | LVS_SINGLESEL | WS_TABSTOP,
             kCleanupSelectionList,
             WS_EX_CLIENTEDGE);
-        recycle_button_ = create(L"BUTTON", L"移至回收站…", BS_DEFPUSHBUTTON | WS_TABSTOP, IDOK);
-        cancel_button_ = create(L"BUTTON", L"取消", BS_PUSHBUTTON | WS_TABSTOP, IDCANCEL);
+        recycle_button_ = create(L"BUTTON", Text(TextId::GuiMoveToRecycleBin), BS_DEFPUSHBUTTON | WS_TABSTOP, IDOK);
+        cancel_button_ = create(L"BUTTON", Text(TextId::GuiCancel), BS_PUSHBUTTON | WS_TABSTOP, IDCANCEL);
         if (instruction_ == nullptr || verification_ == nullptr || files_ == nullptr ||
             recycle_button_ == nullptr || cancel_button_ == nullptr) {
             return false;
@@ -1361,8 +1389,8 @@ private:
             files_,
             LVS_EX_CHECKBOXES | LVS_EX_FULLROWSELECT | LVS_EX_DOUBLEBUFFER | LVS_EX_LABELTIP);
         SetWindowTheme(files_, L"Explorer", nullptr);
-        AddColumn(0, L"勾选后移至回收站", ScaleForDpi(180, GetDpiForWindow(window_)));
-        AddColumn(1, L"路径", ScaleForDpi(600, GetDpiForWindow(window_)));
+        AddColumn(0, Text(TextId::GuiColumnMoveToRecycleBin), ScaleForDpi(180, GetDpiForWindow(window_)));
+        AddColumn(1, Text(TextId::GuiColumnPath), ScaleForDpi(600, GetDpiForWindow(window_)));
         for (std::size_t index = 0U; index < group_->files.size(); ++index) {
             LVITEMW item{};
             item.mask = LVIF_TEXT;
@@ -1392,24 +1420,24 @@ private:
 
     [[nodiscard]] std::wstring VerificationDescription() const {
         if (!group_) {
-            return L"无法读取确认信息。";
+            return Text(TextId::GuiVerificationInfoUnavailable);
         }
         switch (group_->verification) {
         case DuplicateVerification::SameSizeCandidate:
-            return L"确认方式：仅元数据；移动前按本次选择执行路径检查。";
+            return Text(TextId::GuiVerificationMetadataInfo);
         case DuplicateVerification::SampleHashCandidate:
-            return L"确认方式：采样哈希；移动前按本次选择执行路径检查，不自动升级验证。";
+            return Text(TextId::GuiVerificationSampleInfo);
         case DuplicateVerification::FullBlake3:
-            return L"确认方式：完整 BLAKE3；移动前将重新计算目标文件的完整哈希。";
+            return Text(TextId::GuiVerificationFullInfo);
         case DuplicateVerification::ByteForByte:
-            return L"确认方式：全字节比对；移动前将重新执行目标文件与保留文件的全字节比对。";
+            return Text(TextId::GuiVerificationByteInfo);
         }
-        return L"确认方式：按本次扫描选择执行。";
+        return Text(TextId::GuiVerificationScanInfo);
     }
 
     void BuildPlanAndClose() {
         if (!group_ || group_->files.size() < 2U) {
-            MessageBoxW(window_, L"该结果组不具备清理所需的路径信息。", kWindowTitle, MB_OK | MB_ICONERROR);
+            MessageBoxW(window_, Text(TextId::GuiCleanupGroupNoPath), Text(TextId::AppTitle), MB_OK | MB_ICONERROR);
             return;
         }
 
@@ -1434,8 +1462,8 @@ private:
         if (plan->target_indices.empty() || !has_retained) {
             MessageBoxW(
                 window_,
-                L"请勾选至少一个要移至回收站的路径，并保留至少一个未勾选路径。",
-                kWindowTitle,
+                Text(TextId::GuiCleanupNoSelection),
+                Text(TextId::AppTitle),
                 MB_OK | MB_ICONWARNING);
             return;
         }
@@ -1444,17 +1472,23 @@ private:
                 ? MakeRecycleBinCleanupItem(*group_, target_index, plan->retained_index)
                 : MakeUserSelectedRecycleBinCleanupItem(*group_, target_index, plan->retained_index);
             if (!item.has_value()) {
-                MessageBoxW(window_, L"无法为该选择建立安全的回收站清理请求。", kWindowTitle, MB_OK | MB_ICONERROR);
+                MessageBoxW(
+                    window_,
+                    Text(TextId::GuiCleanupRequestBuildFailed),
+                    Text(TextId::AppTitle),
+                    MB_OK | MB_ICONERROR);
                 return;
             }
         }
 
-        const std::wstring confirmation =
-            L"将把 " + std::to_wstring(plan->target_indices.size()) +
-            L" 个勾选路径移到 Windows 回收站。\n\n"
-            L"清理前会按本次扫描选择的验证方式执行相应检查；程序不会自动升级验证级别。\n\n"
-            L"不满足回收站语义的项目都会保留。\n\n继续吗？";
-        if (MessageBoxW(window_, confirmation.c_str(), L"确认移至回收站", MB_OKCANCEL | MB_ICONWARNING) != IDOK) {
+        const std::wstring confirmation = FormatText(
+            TextId::GuiCleanupConfirmationTemplate,
+            {std::to_wstring(plan->target_indices.size())});
+        if (MessageBoxW(
+                window_,
+                confirmation.c_str(),
+                Text(TextId::GuiCleanupConfirmationTitle),
+                MB_OKCANCEL | MB_ICONWARNING) != IDOK) {
             return;
         }
         pending_plan_ = std::move(plan);
@@ -1558,39 +1592,39 @@ private:
 
 [[nodiscard]] std::wstring DescribeCleanupResult(const RecycleBinCleanupResult& result) {
     if (result.Recycled()) {
-        return L"已移至回收站";
+        return Text(TextId::GuiCleanupStatusMoved);
     }
     switch (result.status) {
     case RecycleBinCleanupStatus::ReadyForRecycle:
-        return L"可移至回收站";
+        return Text(TextId::GuiCleanupStatusReady);
     case RecycleBinCleanupStatus::InvalidRequest:
-        return L"无效清理请求";
+        return Text(TextId::GuiCleanupStatusInvalidRequest);
     case RecycleBinCleanupStatus::NotContentConfirmed:
-        return L"未完成内容确认";
+        return Text(TextId::GuiCleanupStatusUnconfirmed);
     case RecycleBinCleanupStatus::Unavailable:
-        return L"文件不可用";
+        return Text(TextId::GuiCleanupStatusUnavailable);
     case RecycleBinCleanupStatus::AccessDenied:
-        return L"访问被拒绝";
+        return Text(TextId::GuiCleanupStatusAccessDenied);
     case RecycleBinCleanupStatus::UnsupportedFile:
-        return L"不支持的文件或卷";
+        return Text(TextId::GuiCleanupStatusUnsupported);
     case RecycleBinCleanupStatus::ChangedSinceVerification:
-        return L"确认后已变化";
+        return Text(TextId::GuiCleanupStatusChanged);
     case RecycleBinCleanupStatus::ContentMismatch:
-        return L"重新验证不匹配";
+        return Text(TextId::GuiCleanupStatusMismatch);
     case RecycleBinCleanupStatus::Cancelled:
-        return L"已取消";
+        return Text(TextId::GuiCleanupStatusCancelled);
     case RecycleBinCleanupStatus::RecycleBinUnavailable:
-        return L"回收站不可用";
+        return Text(TextId::GuiCleanupStatusRecycleUnavailable);
     case RecycleBinCleanupStatus::ShellFailure:
-        return L"Shell 回收站操作失败";
+        return Text(TextId::GuiCleanupStatusShellFailed);
     case RecycleBinCleanupStatus::AuditFailure:
-        return L"审计写入失败";
+        return Text(TextId::GuiCleanupStatusAuditFailed);
     case RecycleBinCleanupStatus::IoError:
-        return L"文件 I/O 失败";
+        return Text(TextId::GuiCleanupStatusIoFailed);
     case RecycleBinCleanupStatus::Recycled:
-        return L"回收站状态不完整";
+        return Text(TextId::GuiCleanupStatusIncomplete);
     }
-    return L"未知结果";
+    return Text(TextId::GuiCleanupStatusUnknown);
 }
 
 class CleanupResultsWindow final {
@@ -1630,7 +1664,7 @@ public:
         window_ = CreateWindowExW(
             WS_EX_DLGMODALFRAME,
             kCleanupResultsWindowClassName,
-            L"清理记录",
+            Text(TextId::GuiCleanupHistoryTitle),
             WS_CAPTION | WS_SYSMENU | WS_THICKFRAME | WS_CLIPCHILDREN,
             CW_USEDEFAULT,
             CW_USEDEFAULT,
@@ -1774,7 +1808,7 @@ private:
             LVS_REPORT | LVS_SHOWSELALWAYS | LVS_SINGLESEL | WS_TABSTOP,
             kCleanupResultsList,
             WS_EX_CLIENTEDGE);
-        close_button_ = create(L"BUTTON", L"关闭", BS_DEFPUSHBUTTON | WS_TABSTOP, IDOK);
+        close_button_ = create(L"BUTTON", Text(TextId::GuiClose), BS_DEFPUSHBUTTON | WS_TABSTOP, IDOK);
         if (summary_label_ == nullptr || records_ == nullptr || close_button_ == nullptr) {
             return false;
         }
@@ -1782,10 +1816,10 @@ private:
             records_,
             LVS_EX_FULLROWSELECT | LVS_EX_DOUBLEBUFFER | LVS_EX_LABELTIP);
         SetWindowTheme(records_, L"Explorer", nullptr);
-        AddColumn(0, L"结果", 150);
-        AddColumn(1, L"文件大小", 110);
-        AddColumn(2, L"路径", 360);
-        AddColumn(3, L"详情", 280);
+        AddColumn(0, Text(TextId::GuiColumnResult), 150);
+        AddColumn(1, Text(TextId::GuiColumnFileSize), 110);
+        AddColumn(2, Text(TextId::GuiColumnPath), 360);
+        AddColumn(3, Text(TextId::GuiColumnDetails), 280);
         for (const CleanupHistoryEntry& entry : entries_) {
             AppendRow(entry);
         }
@@ -1818,17 +1852,18 @@ private:
         const std::wstring size = FormatByteCount(entry.logical_size);
         const std::wstring path = entry.path.native();
         std::wstring details = entry.result.message.empty()
-            ? (entry.result.audit_written ? L"已写入审计记录。" : L"未提供进一步的错误信息。")
+            ? (entry.result.audit_written ? Text(TextId::GuiHistoryAuditWritten) : Text(TextId::GuiHistoryNoFurtherError))
             : entry.result.message;
-        details += L" 物理预计：";
+        details += Text(TextId::GuiHistoryPhysicalEstimate);
         if (!entry.physical_estimate_complete) {
-            details += L"未完成身份确认。";
+            details += Text(TextId::GuiHistoryIdentityIncomplete);
         } else {
-            details += FormatByteCount(entry.selected_estimated_reclaim_before_bytes) +
-                       L" → " + FormatByteCount(entry.selected_estimated_reclaim_after_bytes) +
-                       L"（成功后）。";
+            details += FormatText(
+                TextId::GuiHistoryAfterSuccessTemplate,
+                {FormatByteCount(entry.selected_estimated_reclaim_before_bytes),
+                 FormatByteCount(entry.selected_estimated_reclaim_after_bytes)});
             if (!entry.result.Recycled()) {
-                details += L" 本项未成功移入回收站，预计值未实际扣除。";
+                details += Text(TextId::GuiHistoryNotDeducted);
             }
         }
         ListView_SetItemText(records_, row, 1, const_cast<wchar_t*>(size.c_str()));
@@ -1955,7 +1990,7 @@ public:
         hwnd_ = CreateWindowExW(
             0,
             kWindowClassName,
-            kWindowTitle,
+            Text(TextId::AppTitle),
             WS_OVERLAPPEDWINDOW | WS_CLIPCHILDREN,
             CW_USEDEFAULT,
             CW_USEDEFAULT,
@@ -2224,11 +2259,11 @@ private:
             return control;
         };
 
-        scope_label_ = create(L"STATIC", L"扫描范围", SS_LEFT | SS_CENTERIMAGE | SS_NOPREFIX, 0);
+        scope_label_ = create(L"STATIC", Text(TextId::GuiScopeLabel), SS_LEFT | SS_CENTERIMAGE | SS_NOPREFIX, 0);
         scope_combo_ = create(L"COMBOBOX", L"", CBS_DROPDOWNLIST | WS_VSCROLL | WS_TABSTOP, kControlScope);
-        SendMessageW(scope_combo_, CB_ADDSTRING, 0, reinterpret_cast<LPARAM>(L"全部已索引的文件"));
-        SendMessageW(scope_combo_, CB_ADDSTRING, 0, reinterpret_cast<LPARAM>(L"指定单个文件夹"));
-        SendMessageW(scope_combo_, CB_ADDSTRING, 0, reinterpret_cast<LPARAM>(L"自定义包含/排除范围"));
+        SendMessageW(scope_combo_, CB_ADDSTRING, 0, reinterpret_cast<LPARAM>(Text(TextId::GuiScopeAllIndexed)));
+        SendMessageW(scope_combo_, CB_ADDSTRING, 0, reinterpret_cast<LPARAM>(Text(TextId::GuiScopeSingleFolder)));
+        SendMessageW(scope_combo_, CB_ADDSTRING, 0, reinterpret_cast<LPARAM>(Text(TextId::GuiScopeCustom)));
         SendMessageW(scope_combo_, CB_SETCURSEL, 0, 0);
         scope_path_ = CreateWindowExW(
             0,
@@ -2246,40 +2281,45 @@ private:
         if (scope_path_ != nullptr) {
             SendMessageW(scope_path_, WM_SETFONT, reinterpret_cast<WPARAM>(ui_font_), TRUE);
         }
-        browse_button_ = create(L"BUTTON", L"浏览…", BS_PUSHBUTTON | WS_TABSTOP, kControlBrowse);
-        edit_range_button_ = create(L"BUTTON", L"编辑范围…", BS_PUSHBUTTON | WS_TABSTOP, kControlEditRange);
+        browse_button_ = create(L"BUTTON", Text(TextId::GuiBrowse), BS_PUSHBUTTON | WS_TABSTOP, kControlBrowse);
+        edit_range_button_ = create(L"BUTTON", Text(TextId::GuiEditRange), BS_PUSHBUTTON | WS_TABSTOP, kControlEditRange);
 
-        minimum_size_label_ = create(L"STATIC", L"最小大小", SS_LEFT | SS_CENTERIMAGE | SS_NOPREFIX, 0);
+        minimum_size_label_ = create(L"STATIC", Text(TextId::GuiMinimumSizeLabel), SS_LEFT | SS_CENTERIMAGE | SS_NOPREFIX, 0);
         minimum_size_combo_ = create(L"COMBOBOX", L"", CBS_DROPDOWN | WS_VSCROLL | WS_TABSTOP, kControlMinimumSize);
-        for (const wchar_t* option : {L"1 MiB", L"10 MiB", L"100 MiB", L"1 GiB", L"不限"}) {
+        for (const wchar_t* option : {
+                 Text(TextId::GuiMinimumSize1MiB),
+                 Text(TextId::GuiMinimumSize10MiB),
+                 Text(TextId::GuiMinimumSize100MiB),
+                 Text(TextId::GuiMinimumSize1GiB),
+                 Text(TextId::GuiUnlimited)}) {
             SendMessageW(minimum_size_combo_, CB_ADDSTRING, 0, reinterpret_cast<LPARAM>(option));
         }
         SendMessageW(minimum_size_combo_, CB_SETCURSEL, 0, 0);
 
-        scan_order_label_ = create(L"STATIC", L"扫描顺序", SS_LEFT | SS_CENTERIMAGE | SS_NOPREFIX, 0);
+        scan_order_label_ = create(L"STATIC", Text(TextId::GuiScanOrderLabel), SS_LEFT | SS_CENTERIMAGE | SS_NOPREFIX, 0);
         scan_order_combo_ = create(L"COMBOBOX", L"", CBS_DROPDOWNLIST | WS_VSCROLL | WS_TABSTOP, kControlScanOrder);
-        SendMessageW(scan_order_combo_, CB_ADDSTRING, 0, reinterpret_cast<LPARAM>(L"文件大小：从大到小"));
-        SendMessageW(scan_order_combo_, CB_ADDSTRING, 0, reinterpret_cast<LPARAM>(L"文件大小：从小到大"));
+        SendMessageW(scan_order_combo_, CB_ADDSTRING, 0, reinterpret_cast<LPARAM>(Text(TextId::GuiOrderDescending)));
+        SendMessageW(scan_order_combo_, CB_ADDSTRING, 0, reinterpret_cast<LPARAM>(Text(TextId::GuiOrderAscending)));
         SendMessageW(scan_order_combo_, CB_SETCURSEL, 0, 0);
 
-        verification_label_ = create(L"STATIC", L"验证方式", SS_LEFT | SS_CENTERIMAGE | SS_NOPREFIX, 0);
+        verification_label_ = create(L"STATIC", Text(TextId::GuiVerificationLabel), SS_LEFT | SS_CENTERIMAGE | SS_NOPREFIX, 0);
         verification_combo_ = create(
             L"COMBOBOX",
             L"",
             CBS_DROPDOWNLIST | WS_VSCROLL | WS_TABSTOP,
             kControlVerificationMode);
         for (const wchar_t* option : {
-                 L"仅元数据（不读取文件）",
-                 L"采样哈希（候选）",
-                 L"完整 BLAKE3（推荐）",
-                 L"全字节比对（大文件先采样）"}) {
+                 Text(TextId::GuiVerificationMetadataOption),
+                 Text(TextId::GuiVerificationSampleOption),
+                 Text(TextId::GuiVerificationFullOption),
+                 Text(TextId::GuiVerificationByteOption)}) {
             SendMessageW(verification_combo_, CB_ADDSTRING, 0, reinterpret_cast<LPARAM>(option));
         }
         SendMessageW(verification_combo_, CB_SETCURSEL, 2, 0);
 
         match_file_name_ = create(
             L"BUTTON",
-            L"仅同名",
+            Text(TextId::GuiMatchFileName),
             BS_AUTOCHECKBOX | WS_TABSTOP,
             kControlMatchFileName);
 
@@ -2358,27 +2398,27 @@ private:
             SS_BITMAP | SS_CENTERIMAGE,
             kControlPreviewThumbnail);
         preview_name_ = create_preview_child(
-            L"文件名：未选择文件",
+            Text(TextId::GuiPreviewNameNone),
             SS_LEFT | SS_ENDELLIPSIS | SS_NOPREFIX,
             kControlPreviewName);
         preview_type_ = create_preview_child(
-            L"类型：",
+            Text(TextId::GuiPreviewTypePrefix),
             SS_LEFT | SS_ENDELLIPSIS | SS_NOPREFIX,
             kControlPreviewType);
         preview_size_ = create_preview_child(
-            L"大小：",
+            Text(TextId::GuiPreviewSizePrefix),
             SS_LEFT | SS_ENDELLIPSIS | SS_NOPREFIX,
             kControlPreviewSize);
         preview_location_ = create_preview_child(
-            L"位置：",
+            Text(TextId::GuiPreviewLocationPrefix),
             SS_LEFT | SS_ENDELLIPSIS | SS_NOPREFIX,
             kControlPreviewLocation);
         preview_created_ = create_preview_child(
-            L"创建日期：",
+            Text(TextId::GuiPreviewCreatedPrefix),
             SS_LEFT | SS_ENDELLIPSIS | SS_NOPREFIX,
             kControlPreviewCreated);
         preview_modified_ = create_preview_child(
-            L"修改日期：",
+            Text(TextId::GuiPreviewModifiedPrefix),
             SS_LEFT | SS_ENDELLIPSIS | SS_NOPREFIX,
             kControlPreviewModified);
         if (preview_thumbnail_ == nullptr || preview_name_ == nullptr || preview_type_ == nullptr ||
@@ -2389,17 +2429,17 @@ private:
 
         logical_metric_ = create(
             L"STATIC",
-            L"逻辑重复数据：0 B",
+            Text(TextId::GuiLogicalMetricInitial),
             SS_LEFT | SS_CENTERIMAGE | SS_ENDELLIPSIS | SS_NOPREFIX,
             0);
         reclaimable_metric_ = create(
             L"STATIC",
-            L"预计释放：0 B",
+            Text(TextId::GuiReclaimableMetricInitial),
             SS_LEFT | SS_CENTERIMAGE | SS_ENDELLIPSIS | SS_NOPREFIX,
             0);
         selected_metric_ = create(
             L"STATIC",
-            L"当前选择：没有待回收项",
+            Text(TextId::GuiSelectedMetricNone),
             SS_LEFT | SS_CENTERIMAGE | SS_ENDELLIPSIS | SS_NOPREFIX,
             0);
         for (const HWND metric : {logical_metric_, reclaimable_metric_, selected_metric_}) {
@@ -2408,7 +2448,7 @@ private:
         status_ = CreateWindowExW(
             0,
             STATUSCLASSNAMEW,
-            L"就绪",
+            Text(TextId::GuiReady),
             WS_CHILD | WS_VISIBLE | SBARS_SIZEGRIP,
             0,
             0,
@@ -2437,15 +2477,15 @@ private:
 
     void CreateApplicationMenu() {
         HMENU menu = CreateMenu();
-        AppendMenuW(menu, MF_STRING, kCommandScanStart, L"开始扫描");
-        AppendMenuW(menu, MF_STRING, kCommandScanPause, L"暂停");
-        AppendMenuW(menu, MF_STRING, kCommandScanStop, L"停止");
-        AppendMenuW(menu, MF_STRING, kCommandScanDiagnostics, L"扫描统计…");
-        AppendMenuW(menu, MF_STRING, kCommandCleanupCheckedFiles, L"清理勾选文件");
-        AppendMenuW(menu, MF_STRING, kCommandCleanupHistory, L"清理记录…");
+        AppendMenuW(menu, MF_STRING, kCommandScanStart, Text(TextId::GuiMenuStart));
+        AppendMenuW(menu, MF_STRING, kCommandScanPause, Text(TextId::GuiMenuPause));
+        AppendMenuW(menu, MF_STRING, kCommandScanStop, Text(TextId::GuiMenuStop));
+        AppendMenuW(menu, MF_STRING, kCommandScanDiagnostics, Text(TextId::GuiMenuDiagnostics));
+        AppendMenuW(menu, MF_STRING, kCommandCleanupCheckedFiles, Text(TextId::GuiMenuCleanupChecked));
+        AppendMenuW(menu, MF_STRING, kCommandCleanupHistory, Text(TextId::GuiMenuCleanupHistory));
         HMENU help_menu = CreatePopupMenu();
-        AppendMenuW(help_menu, MF_STRING, kCommandAbout, L"关于 EveryTwins");
-        AppendMenuW(menu, MF_POPUP, reinterpret_cast<UINT_PTR>(help_menu), L"帮助");
+        AppendMenuW(help_menu, MF_STRING, kCommandAbout, Text(TextId::GuiMenuAbout));
+        AppendMenuW(menu, MF_POPUP, reinterpret_cast<UINT_PTR>(help_menu), Text(TextId::GuiMenuHelp));
         SetMenu(hwnd_, menu);
     }
 
@@ -2570,7 +2610,7 @@ private:
         std::wstring summary;
         for (const std::wstring& drive : drives) {
             if (!summary.empty()) {
-                summary += L"、";
+                summary += Text(TextId::DriveSeparator);
             }
             summary += drive;
         }
@@ -2800,30 +2840,30 @@ private:
         const auto label_width = [&](const std::wstring_view text) {
             return MeasureTextWidth(text) + label_padding;
         };
-        const int scope_label_width = label_width(L"扫描范围");
-        const int minimum_size_label_width = label_width(L"最小大小");
-        const int scan_order_label_width = label_width(L"扫描顺序");
-        const int verification_label_width = label_width(L"验证方式");
+        const int scope_label_width = label_width(Text(TextId::GuiScopeLabel));
+        const int minimum_size_label_width = label_width(Text(TextId::GuiMinimumSizeLabel));
+        const int scan_order_label_width = label_width(Text(TextId::GuiScanOrderLabel));
+        const int verification_label_width = label_width(Text(TextId::GuiVerificationLabel));
         const int scope_width = (std::max)(
             ScaleForDpi(168, dpi),
-            MeasureTextWidth(L"全部已索引的文件") + combo_insets);
+            MeasureTextWidth(Text(TextId::GuiScopeAllIndexed)) + combo_insets);
         const int browse_width = (std::max)(
             ScaleForDpi(72, dpi),
-            MeasureTextWidth(L"浏览…") + ScaleForDpi(20, dpi));
+            MeasureTextWidth(Text(TextId::GuiBrowse)) + ScaleForDpi(20, dpi));
         const int edit_range_width = (std::max)(
             ScaleForDpi(88, dpi),
-            MeasureTextWidth(L"编辑范围…") + ScaleForDpi(20, dpi));
+            MeasureTextWidth(Text(TextId::GuiEditRange)) + ScaleForDpi(20, dpi));
         const int minimum_combo_width = (std::max)(
             ScaleForDpi(118, dpi),
-            MeasureTextWidth(L"100 MiB") + combo_insets);
+            MeasureTextWidth(Text(TextId::GuiMinimumSize100MiB)) + combo_insets);
         const int match_file_name_width =
-            MeasureTextWidth(L"仅同名") + GetSystemMetricsForDpi(SM_CXMENUCHECK, dpi) + ScaleForDpi(8, dpi);
+            MeasureTextWidth(Text(TextId::GuiMatchFileName)) + GetSystemMetricsForDpi(SM_CXMENUCHECK, dpi) + ScaleForDpi(8, dpi);
         const int order_combo_width = (std::max)(
             ScaleForDpi(160, dpi),
-            MeasureTextWidth(L"文件大小：从小到大") + combo_insets);
+            MeasureTextWidth(Text(TextId::GuiOrderAscending)) + combo_insets);
         const int verification_combo_width = (std::max)(
             ScaleForDpi(200, dpi),
-            MeasureTextWidth(L"全字节比对（大文件先采样）") + combo_insets);
+            MeasureTextWidth(Text(TextId::GuiVerificationByteOption)) + combo_insets);
 
         const int first_row_y = margin;
         const int second_row_y = first_row_y + row_height + gap;
@@ -2980,10 +3020,8 @@ private:
         case kCommandAbout:
             MessageBoxW(
                 hwnd_,
-                L"EveryTwins 使用 Everything 1.5 提供候选元数据，并只对候选进行内容验证。\n\n"
-                L"验证方式可选择元数据、采样哈希、完整 BLAKE3 或全字节比对。"
-                L"回收站删除、硬链接物理空间统计和哈希缓存仍在后续里程碑。",
-                kWindowTitle,
+                Text(TextId::GuiAboutText),
+                Text(TextId::AppTitle),
                 MB_OK | MB_ICONINFORMATION);
             return;
         case kControlScope:
@@ -3019,14 +3057,14 @@ private:
             nullptr,
             SW_SHOWNORMAL);
         if (reinterpret_cast<INT_PTR>(result) <= 32) {
-            SetStatus(L"无法用系统默认方式打开文件：" + path.native());
+            SetStatus(FormatText(TextId::GuiOpenDefaultFailedTemplate, {path.native()}));
         }
     }
 
     void OpenResultPath(const std::filesystem::path& path) {
         const std::filesystem::path folder = path.parent_path();
         if (folder.empty()) {
-            SetStatus(L"无法定位文件所在路径：" + path.native());
+            SetStatus(FormatText(TextId::GuiLocatePathFailedTemplate, {path.native()}));
             return;
         }
         const HINSTANCE result = ShellExecuteW(
@@ -3037,7 +3075,7 @@ private:
             nullptr,
             SW_SHOWNORMAL);
         if (reinterpret_cast<INT_PTR>(result) <= 32) {
-            SetStatus(L"无法打开文件所在路径：" + folder.native());
+            SetStatus(FormatText(TextId::GuiOpenFolderFailedTemplate, {folder.native()}));
         }
     }
 
@@ -3189,22 +3227,22 @@ private:
         preview_request_width_ = 0;
         SetPreviewBitmap(nullptr);
         if (preview_name_ != nullptr) {
-            SetWindowTextW(preview_name_, L"文件名：未选择文件");
+            SetWindowTextW(preview_name_, Text(TextId::GuiPreviewNameNone));
         }
         if (preview_type_ != nullptr) {
-            SetWindowTextW(preview_type_, L"类型：");
+            SetWindowTextW(preview_type_, Text(TextId::GuiPreviewTypePrefix));
         }
         if (preview_size_ != nullptr) {
-            SetWindowTextW(preview_size_, L"大小：");
+            SetWindowTextW(preview_size_, Text(TextId::GuiPreviewSizePrefix));
         }
         if (preview_location_ != nullptr) {
-            SetWindowTextW(preview_location_, L"位置：");
+            SetWindowTextW(preview_location_, Text(TextId::GuiPreviewLocationPrefix));
         }
         if (preview_created_ != nullptr) {
-            SetWindowTextW(preview_created_, L"创建日期：");
+            SetWindowTextW(preview_created_, Text(TextId::GuiPreviewCreatedPrefix));
         }
         if (preview_modified_ != nullptr) {
-            SetWindowTextW(preview_modified_, L"修改日期：");
+            SetWindowTextW(preview_modified_, Text(TextId::GuiPreviewModifiedPrefix));
         }
     }
 
@@ -3244,7 +3282,7 @@ private:
         if (data->type.empty()) {
             data->type = path.extension().native();
             if (data->type.empty()) {
-                data->type = L"文件";
+                data->type = Text(TextId::GuiPreviewFileType);
             }
         }
         data->size = FormatByteCount(size);
@@ -3288,12 +3326,12 @@ private:
             }
             return;
         }
-        SetWindowTextW(preview_name_, (L"文件名：" + data->name).c_str());
-        SetWindowTextW(preview_type_, (L"类型：" + data->type).c_str());
-        SetWindowTextW(preview_size_, (L"大小：" + data->size).c_str());
-        SetWindowTextW(preview_location_, (L"位置：" + data->location).c_str());
-        SetWindowTextW(preview_created_, (L"创建日期：" + data->created).c_str());
-        SetWindowTextW(preview_modified_, (L"修改日期：" + data->modified).c_str());
+        SetWindowTextW(preview_name_, (std::wstring(Text(TextId::GuiPreviewNamePrefix)) + data->name).c_str());
+        SetWindowTextW(preview_type_, (std::wstring(Text(TextId::GuiPreviewTypePrefix)) + data->type).c_str());
+        SetWindowTextW(preview_size_, (std::wstring(Text(TextId::GuiPreviewSizePrefix)) + data->size).c_str());
+        SetWindowTextW(preview_location_, (std::wstring(Text(TextId::GuiPreviewLocationPrefix)) + data->location).c_str());
+        SetWindowTextW(preview_created_, (std::wstring(Text(TextId::GuiPreviewCreatedPrefix)) + data->created).c_str());
+        SetWindowTextW(preview_modified_, (std::wstring(Text(TextId::GuiPreviewModifiedPrefix)) + data->modified).c_str());
         SetPreviewBitmap(data->bitmap);
         data->bitmap = nullptr;
     }
@@ -3344,12 +3382,12 @@ private:
         preview_selection_key_ = selection_key;
         preview_request_width_ = thumbnail_side;
         SetPreviewBitmap(nullptr);
-        SetWindowTextW(preview_name_, L"文件名：正在加载…");
-        SetWindowTextW(preview_type_, L"类型：");
-        SetWindowTextW(preview_size_, L"大小：");
-        SetWindowTextW(preview_location_, L"位置：");
-        SetWindowTextW(preview_created_, L"创建日期：");
-        SetWindowTextW(preview_modified_, L"修改日期：");
+        SetWindowTextW(preview_name_, Text(TextId::GuiPreviewNameLoading));
+        SetWindowTextW(preview_type_, Text(TextId::GuiPreviewTypePrefix));
+        SetWindowTextW(preview_size_, Text(TextId::GuiPreviewSizePrefix));
+        SetWindowTextW(preview_location_, Text(TextId::GuiPreviewLocationPrefix));
+        SetWindowTextW(preview_created_, Text(TextId::GuiPreviewCreatedPrefix));
+        SetWindowTextW(preview_modified_, Text(TextId::GuiPreviewModifiedPrefix));
         preview_worker_ = std::jthread([this, file, generation, thumbnail_side](const std::stop_token stop_token) {
             if (stop_token.stop_requested()) {
                 return;
@@ -3382,7 +3420,7 @@ private:
         const HRESULT com_result = CoInitializeEx(nullptr, COINIT_APARTMENTTHREADED);
         const bool uninitialize_com = SUCCEEDED(com_result);
         if (FAILED(com_result) && com_result != RPC_E_CHANGED_MODE) {
-            SetStatus(L"无法初始化系统右键菜单：" + path.native());
+            SetStatus(FormatText(TextId::GuiOpenContextMenuInitFailedTemplate, {path.native()}));
             return;
         }
 
@@ -3411,14 +3449,14 @@ private:
         HRESULT result = SHParseDisplayName(path.c_str(), nullptr, &item_id_list, 0, nullptr);
         if (FAILED(result)) {
             cleanup();
-            SetStatus(L"无法定位系统右键菜单对象：" + path.native());
+            SetStatus(FormatText(TextId::GuiOpenContextMenuObjectFailedTemplate, {path.native()}));
             return;
         }
         PCUITEMID_CHILD child_id = nullptr;
         result = SHBindToParent(item_id_list, IID_PPV_ARGS(&parent_folder), &child_id);
         if (FAILED(result) || parent_folder == nullptr || child_id == nullptr) {
             cleanup();
-            SetStatus(L"无法定位文件所在目录：" + path.native());
+            SetStatus(FormatText(TextId::GuiLocateParentFailedTemplate, {path.native()}));
             return;
         }
         result = parent_folder->GetUIObjectOf(
@@ -3430,7 +3468,7 @@ private:
             reinterpret_cast<void**>(&context_menu));
         if (FAILED(result) || context_menu == nullptr) {
             cleanup();
-            SetStatus(L"系统未提供该文件的右键菜单：" + path.native());
+            SetStatus(FormatText(TextId::GuiContextMenuUnavailableTemplate, {path.native()}));
             return;
         }
 
@@ -3438,7 +3476,7 @@ private:
         if (popup_menu == nullptr ||
             FAILED(context_menu->QueryContextMenu(popup_menu, 0, 1, kResultContextOpenPath - 1U, CMF_NORMAL))) {
             cleanup();
-            SetStatus(L"无法创建系统右键菜单：" + path.native());
+            SetStatus(FormatText(TextId::GuiContextMenuCreateFailedTemplate, {path.native()}));
             return;
         }
         InsertMenuW(
@@ -3446,7 +3484,7 @@ private:
             0,
             MF_BYPOSITION | MF_STRING,
             kResultContextOpenPath,
-            L"打开路径");
+            Text(TextId::GuiContextMenuOpenPath));
         InsertMenuW(popup_menu, 1, MF_BYPOSITION | MF_SEPARATOR, 0, nullptr);
         const UINT selected_command = TrackPopupMenu(
             popup_menu,
@@ -3614,13 +3652,13 @@ private:
                 text = FormatByteCount(file.size);
                 break;
             case 4:
-                text = L"文件";
+                text = Text(TextId::GuiResultFile);
                 break;
             case 5:
                 text = L"";
                 break;
             case 6:
-                text = L"组内文件";
+                text = Text(TextId::GuiResultGroupFiles);
                 break;
             default:
                 break;
@@ -3653,16 +3691,16 @@ private:
         case 6:
             switch (group.verification) {
             case DuplicateVerification::SameSizeCandidate:
-                text = L"同尺寸候选（未读取）";
+                text = Text(TextId::GuiResultCandidateMetadata);
                 break;
             case DuplicateVerification::SampleHashCandidate:
-                text = L"采样哈希候选（未确认）";
+                text = Text(TextId::GuiResultCandidateSample);
                 break;
             case DuplicateVerification::FullBlake3:
-                text = L"完整 BLAKE3 已确认";
+                text = Text(TextId::GuiResultConfirmedFull);
                 break;
             case DuplicateVerification::ByteForByte:
-                text = L"全字节比对已确认";
+                text = Text(TextId::GuiResultConfirmedByte);
                 break;
             }
             break;
@@ -3973,7 +4011,7 @@ private:
         } else if (checked) {
             const std::size_t checked_count = static_cast<std::size_t>(std::count(group_checked.begin(), group_checked.end(), true));
             if (checked_count + 1U >= group_checked.size()) {
-                SetStatus(L"每组至少必须保留一个未勾选文件；请先取消勾选其他文件。");
+                SetStatus(Text(TextId::GuiSelectionConstraint));
                 ApplyResultCheckStates();
                 UpdateCleanupCommand();
                 return;
@@ -4032,7 +4070,7 @@ private:
 
     void ShowCleanupSelection() {
         if (cleanup_active_) {
-            SetStatus(L"正在执行回收站清理；请等待当前清理完成。");
+            SetStatus(Text(TextId::GuiCleanupAlreadyRunningStatus));
             return;
         }
         if (cleanup_selection_window_ != nullptr && IsWindow(cleanup_selection_window_) != FALSE) {
@@ -4065,16 +4103,19 @@ private:
         if (plans.empty()) {
             MessageBoxW(
                 hwnd_,
-                L"请先勾选至少一个要移至回收站的文件。每组必须保留一个未勾选文件。",
-                kWindowTitle,
+                Text(TextId::GuiBatchNoSelection),
+                Text(TextId::AppTitle),
                 MB_OK | MB_ICONINFORMATION);
             return;
         }
-        std::wstring confirmation =
-            L"将把 " + std::to_wstring(target_count) + L" 个勾选路径移至 Windows 回收站。\n\n";
-        confirmation += L"清理前会按本次扫描选择的验证方式执行相应检查；程序不会自动升级验证级别。\n\n";
-        confirmation += L"每组会保留一个未勾选文件。继续吗？";
-        if (MessageBoxW(hwnd_, confirmation.c_str(), L"确认批量移至回收站", MB_OKCANCEL | MB_ICONWARNING) != IDOK) {
+        const std::wstring confirmation = FormatText(
+            TextId::GuiBatchConfirmationTemplate,
+            {std::to_wstring(target_count)});
+        if (MessageBoxW(
+                hwnd_,
+                confirmation.c_str(),
+                Text(TextId::GuiBatchConfirmationTitle),
+                MB_OKCANCEL | MB_ICONWARNING) != IDOK) {
             return;
         }
         CleanupPlan first = std::move(plans.front());
@@ -4094,7 +4135,11 @@ private:
         auto* history = new CleanupResultsWindow(hwnd_, cleanup_history_entries_, cleanup_history_summary_);
         if (!history->Create()) {
             delete history;
-            MessageBoxW(hwnd_, L"无法创建清理记录窗口。", kWindowTitle, MB_OK | MB_ICONERROR);
+            MessageBoxW(
+                hwnd_,
+                Text(TextId::GuiCleanupResultsCreateFailed),
+                Text(TextId::AppTitle),
+                MB_OK | MB_ICONERROR);
             return;
         }
         cleanup_results_ = history;
@@ -4126,12 +4171,20 @@ private:
 
     void StartCleanup(CleanupPlan plan) {
         if (cleanup_active_) {
-            MessageBoxW(hwnd_, L"已有回收站清理正在进行。", kWindowTitle, MB_OK | MB_ICONINFORMATION);
+            MessageBoxW(
+                hwnd_,
+                Text(TextId::GuiCleanupAlreadyRunning),
+                Text(TextId::AppTitle),
+                MB_OK | MB_ICONINFORMATION);
             return;
         }
         if (!plan.group || plan.group->files.size() < 2U || plan.target_indices.empty() ||
             plan.retained_index >= plan.group->files.size()) {
-            MessageBoxW(hwnd_, L"所选清理计划不完整，未执行任何操作。", kWindowTitle, MB_OK | MB_ICONERROR);
+            MessageBoxW(
+                hwnd_,
+                Text(TextId::GuiCleanupPlanIncomplete),
+                Text(TextId::AppTitle),
+                MB_OK | MB_ICONERROR);
             return;
         }
         if (cleanup_worker_.joinable()) {
@@ -4149,8 +4202,8 @@ private:
                 selected_reclaimable_bytes_by_volume_.clear();
                 MessageBoxW(
                     hwnd_,
-                    L"有项目未通过安全清理计划检查，未执行任何操作。",
-                    kWindowTitle,
+                    Text(TextId::GuiCleanupPlanFailed),
+                    Text(TextId::AppTitle),
                     MB_OK | MB_ICONERROR);
                 return;
             }
@@ -4173,7 +4226,7 @@ private:
             EstimateSelectedReclaimableSpace(*plan.group, plan.target_indices);
         if (selected_estimate.complete) {
             for (const auto& [volume_serial, bytes] : selected_estimate.reclaimable_bytes_by_volume) {
-                std::wstring volume = L"卷 " + std::to_wstring(volume_serial);
+                std::wstring volume = FormatText(TextId::GuiVolumeTemplate, {std::to_wstring(volume_serial)});
                 for (const std::size_t target_index : plan.target_indices) {
                     if (plan.group->verified_identities[target_index].volume_serial == volume_serial) {
                         const std::wstring root = plan.group->files[target_index].path.root_path().native();
@@ -4198,10 +4251,9 @@ private:
                               std::to_wstring(GetTickCount64());
         UpdateSelectedCleanupMetric();
         UpdateCleanupCommand();
-        SetStatus(L"正在进行清理前检查并移至回收站：0 / " + std::to_wstring(work_items.size()));
+        SetStatus(FormatText(TextId::GuiCleanupStartingTemplate, {std::to_wstring(work_items.size())}));
         UpdateCleanupHistorySummary(
-            L"正在清理：已处理 0 / " + std::to_wstring(work_items.size()) +
-            L" 项（列表保留最近 512 项；完整审计在本机 JSONL）。");
+            FormatText(TextId::GuiCleanupRunningTemplate, {std::to_wstring(work_items.size())}));
 
         cleanup_worker_ = std::jthread(
             [this,
@@ -4234,7 +4286,7 @@ private:
                         result.status = RecycleBinCleanupStatus::AuditFailure;
                         result.shell_error = audit_path.error;
                         result.message = audit_path.message.empty()
-                            ? L"无法准备回收站审计日志；未移动文件。"
+                            ? Text(TextId::GuiCleanupAuditPrepareFailed)
                             : audit_path.message;
                     } else {
                         RecycleBinAuditContext audit_context{};
@@ -4351,12 +4403,13 @@ private:
             if (cleanup_worker_.joinable()) {
                 cleanup_worker_.join();
             }
-            SetStatus(
-                L"回收站清理完成：已处理 " + std::to_wstring(event.completed_count) + L" / " +
-                std::to_wstring(event.total_count) + L" 项。请参阅本机审计日志了解每项结果。");
+            SetStatus(FormatText(
+                TextId::GuiCleanupFinishedAuditTemplate,
+                {std::to_wstring(event.completed_count), std::to_wstring(event.total_count)}));
             UpdateCleanupHistorySummary(
-                L"清理完成：已处理 " + std::to_wstring(event.completed_count) + L" / " +
-                std::to_wstring(event.total_count) + L" 项（列表保留最近 512 项；完整审计在本机 JSONL）。");
+                FormatText(
+                    TextId::GuiCleanupFinishedTemplate,
+                    {std::to_wstring(event.completed_count), std::to_wstring(event.total_count)}));
             selected_reclaimable_bytes_by_volume_.clear();
             if (!queued_cleanup_plans_.empty()) {
                 CleanupPlan next = std::move(queued_cleanup_plans_.front());
@@ -4370,21 +4423,26 @@ private:
         }
         if (event.result.Recycled()) {
             RemoveRecycledPathFromResults(event.group_id, event.path);
-            SetStatus(
-                L"已移至回收站（" + std::to_wstring(event.completed_count) + L" / " +
-                std::to_wstring(event.total_count) + L"）：" + event.path.native());
+            SetStatus(FormatText(
+                TextId::GuiCleanupItemMovedTemplate,
+                {std::to_wstring(event.completed_count),
+                 std::to_wstring(event.total_count),
+                 event.path.native()}));
         } else {
             const std::wstring message = event.result.message.empty()
-                ? L"未完成回收站移动。"
+                ? Text(TextId::GuiCleanupItemIncomplete)
                 : event.result.message;
-            SetStatus(
-                L"未移动（" + std::to_wstring(event.completed_count) + L" / " +
-                std::to_wstring(event.total_count) + L"）：" + event.path.native() + L" — " + message);
+            SetStatus(FormatText(
+                TextId::GuiCleanupItemFailedTemplate,
+                {std::to_wstring(event.completed_count),
+                 std::to_wstring(event.total_count),
+                 event.path.native(),
+                 message}));
         }
         AppendCleanupHistory(event);
-        UpdateCleanupHistorySummary(
-            L"正在清理：已处理 " + std::to_wstring(event.completed_count) + L" / " +
-            std::to_wstring(event.total_count) + L" 项（列表保留最近 512 项；完整审计在本机 JSONL）。");
+        UpdateCleanupHistorySummary(FormatText(
+            TextId::GuiCleanupRunningUpdateTemplate,
+            {std::to_wstring(event.completed_count), std::to_wstring(event.total_count)}));
         UpdateSelectedCleanupMetric();
         UpdateCleanupCommand();
     }
@@ -4509,12 +4567,12 @@ private:
         if (reclaimable_metric_ != nullptr) {
             SetWindowTextW(
                 reclaimable_metric_,
-                (L"预计释放：" + FormatByteCount(summary.bytes)).c_str());
+                FormatText(TextId::GuiReclaimableMetricTemplate, {FormatByteCount(summary.bytes)}).c_str());
         }
         if (selected_metric_ != nullptr) {
             const std::wstring text = summary.count == 0U
-                ? L"当前选择：没有待回收项"
-                : L"当前选择：" + std::to_wstring(summary.count) + L" 个文件";
+                ? Text(TextId::GuiSelectedMetricNone)
+                : FormatText(TextId::GuiSelectedMetricCountTemplate, {std::to_wstring(summary.count)});
             SetWindowTextW(selected_metric_, text.c_str());
         }
     }
@@ -4571,9 +4629,9 @@ private:
     }
 
     void UpdateCustomRangeSummary() const {
-        const std::wstring summary =
-            L"包含 " + std::to_wstring(custom_include_paths_.size()) + L" 个目录；排除 " +
-            std::to_wstring(custom_exclude_paths_.size()) + L" 个目录";
+        const std::wstring summary = FormatText(
+            TextId::GuiScopeCustomSummaryTemplate,
+            {std::to_wstring(custom_include_paths_.size()), std::to_wstring(custom_exclude_paths_.size())});
         SetWindowTextW(scope_path_, summary.c_str());
     }
 
@@ -4589,7 +4647,11 @@ private:
         auto* editor = new RangeEditorDialog(hwnd_, custom_include_paths_, custom_exclude_paths_);
         if (!editor->Create()) {
             delete editor;
-            MessageBoxW(hwnd_, L"无法创建范围编辑窗口。", kWindowTitle, MB_OK | MB_ICONERROR);
+            MessageBoxW(
+                hwnd_,
+                Text(TextId::GuiRangeEditorCreateFailed),
+                Text(TextId::AppTitle),
+                MB_OK | MB_ICONERROR);
             return;
         }
         range_editor_window_ = editor->window();
@@ -4605,7 +4667,11 @@ private:
         auto* diagnostics = new ScanDiagnosticsWindow(hwnd_, displayed_statistics_, diagnostic_errors_);
         if (!diagnostics->Create()) {
             delete diagnostics;
-            MessageBoxW(hwnd_, L"无法创建扫描统计窗口。", kWindowTitle, MB_OK | MB_ICONERROR);
+            MessageBoxW(
+                hwnd_,
+                Text(TextId::GuiDiagnosticsCreateFailed),
+                Text(TextId::AppTitle),
+                MB_OK | MB_ICONERROR);
             return;
         }
         scan_diagnostics_ = diagnostics;
@@ -4614,7 +4680,7 @@ private:
 
     void AppendDiagnosticError(const std::filesystem::path& path, std::wstring message) {
         if (message.empty()) {
-            message = L"未提供进一步的错误信息。";
+            message = Text(TextId::GuiDiagnosticFallback);
         }
         if (diagnostic_errors_.size() == kMaximumDiagnosticErrors) {
             diagnostic_errors_.erase(diagnostic_errors_.begin());
@@ -4652,7 +4718,7 @@ private:
     void BrowseForScope() {
         BROWSEINFOW browse{};
         browse.hwndOwner = hwnd_;
-        browse.lpszTitle = L"选择要包含的文件夹";
+        browse.lpszTitle = Text(TextId::GuiBrowseTitle);
         browse.ulFlags = BIF_RETURNONLYFSDIRS | BIF_NEWDIALOGSTYLE;
         PIDLIST_ABSOLUTE item_id_list = SHBrowseForFolderW(&browse);
         if (item_id_list == nullptr) {
@@ -4673,8 +4739,8 @@ private:
         if (!minimum_size.has_value()) {
             MessageBoxW(
                 hwnd_,
-                L"最小大小格式无效。请使用例如 10 MiB、1 GiB 或“不限”。",
-                kWindowTitle,
+                Text(TextId::GuiMinimumSizeInvalid),
+                Text(TextId::AppTitle),
                 MB_OK | MB_ICONWARNING);
             return;
         }
@@ -4704,7 +4770,11 @@ private:
         if (scope_selection == 1) {
             const std::wstring scope_path = Trim(WindowText(scope_path_));
             if (scope_path.empty()) {
-                MessageBoxW(hwnd_, L"请选择要包含的文件夹。", kWindowTitle, MB_OK | MB_ICONWARNING);
+                MessageBoxW(
+                    hwnd_,
+                    Text(TextId::GuiChooseIncludeFolder),
+                    Text(TextId::AppTitle),
+                    MB_OK | MB_ICONWARNING);
                 return;
             }
             RememberScopePath(scope_path);
@@ -4713,8 +4783,8 @@ private:
             if (custom_include_paths_.empty() && custom_exclude_paths_.empty()) {
                 MessageBoxW(
                     hwnd_,
-                    L"请先在“编辑范围…”中添加至少一个包含或排除目录。",
-                    kWindowTitle,
+                    Text(TextId::GuiCustomScopeEmpty),
+                    Text(TextId::AppTitle),
                     MB_OK | MB_ICONWARNING);
                 return;
             }
@@ -4742,12 +4812,12 @@ private:
                 QueueScanEvent(event);
             });
         if (!session_->Start()) {
-            SetStatus(L"无法启动扫描会话。");
+            SetStatus(Text(TextId::GuiSessionStartFailed));
             StopSessionAndDiscardPendingEvents();
             return;
         }
         SetControlsForState(ScanState::Discovering);
-        SetStatus(L"正在连接 Everything 并获取候选文件…");
+        SetStatus(Text(TextId::GuiConnecting));
         UpdateMetrics(session_->statistics());
     }
 
@@ -4757,10 +4827,10 @@ private:
         }
         if (session_->state() == ScanState::Paused) {
             session_->Resume();
-            SetStatus(L"正在继续扫描…");
+            SetStatus(Text(TextId::GuiResuming));
         } else if (session_->state() == ScanState::Discovering || session_->state() == ScanState::Scanning) {
             session_->RequestPause();
-            SetStatus(L"将在当前安全读取边界暂停…");
+            SetStatus(Text(TextId::GuiPausePending));
         }
     }
 
@@ -4769,7 +4839,7 @@ private:
             DiscardPendingScanEventsForStop();
             session_->RequestStop();
             SetControlsForState(ScanState::Cancelling);
-            SetStatus(L"正在停止扫描…");
+            SetStatus(Text(TextId::GuiStopping));
         }
     }
 
@@ -4875,22 +4945,22 @@ private:
         switch (event.state) {
         case ScanState::Discovering:
         case ScanState::Scanning:
-            SetStatus(L"正在扫描…");
+            SetStatus(Text(TextId::GuiScanning));
             break;
         case ScanState::Paused:
-            SetStatus(L"已暂停");
+            SetStatus(Text(TextId::GuiPaused));
             break;
         case ScanState::Cancelling:
-            SetStatus(L"正在停止…");
+            SetStatus(Text(TextId::GuiStopping));
             break;
         case ScanState::Completed:
-            SetStatus(L"扫描完成");
+            SetStatus(Text(TextId::GuiScanCompleted));
             break;
         case ScanState::Cancelled:
-            SetStatus(L"扫描已停止");
+            SetStatus(Text(TextId::GuiScanStopped));
             break;
         case ScanState::Failed:
-            SetStatus(event.message.empty() ? L"扫描失败" : event.message);
+            SetStatus(event.message.empty() ? Text(TextId::GuiScanFailed) : event.message);
             break;
         case ScanState::Created:
             if (!event.message.empty()) {
@@ -4910,9 +4980,11 @@ private:
         const std::size_t logical_duplicate_paths = LogicalDuplicatePathCountForDisplayedGroups();
         SetWindowTextW(
             logical_metric_,
-            (L"逻辑重复数据：" + FormatByteCount(logical_duplicate_bytes) + L"（" +
-             std::to_wstring(result_groups_.size()) + L" 组，" +
-             std::to_wstring(logical_duplicate_paths) + L" 个路径）")
+            FormatText(
+                TextId::GuiLogicalMetricTemplate,
+                {FormatByteCount(logical_duplicate_bytes),
+                 std::to_wstring(result_groups_.size()),
+                 std::to_wstring(logical_duplicate_paths)})
                 .c_str());
         UpdateSelectedCleanupMetric();
         UpdateStatusBar();
@@ -4942,7 +5014,7 @@ private:
                 kCommandScanPause,
                 MF_BYCOMMAND | MF_STRING,
                 kCommandScanPause,
-                is_paused ? L"继续" : L"暂停");
+                is_paused ? Text(TextId::GuiMenuResume) : Text(TextId::GuiMenuPause));
             EnableMenuItem(menu, kCommandScanStart, MF_BYCOMMAND | (active ? MF_GRAYED : MF_ENABLED));
             EnableMenuItem(menu, kCommandScanPause, MF_BYCOMMAND | (can_pause ? MF_ENABLED : MF_GRAYED));
             EnableMenuItem(menu, kCommandScanStop, MF_BYCOMMAND | (active ? MF_ENABLED : MF_GRAYED));
@@ -4957,11 +5029,11 @@ private:
     }
 
     [[nodiscard]] std::wstring CompactStatusText() const {
-        if (status_text_.rfind(L"正在验证：", 0U) == 0U ||
-            status_text_.rfind(L"正在连接", 0U) == 0U ||
-            status_text_.rfind(L"正在继续", 0U) == 0U ||
-            status_text_.rfind(L"将在当前", 0U) == 0U) {
-            return L"扫描中…";
+        if (status_text_.rfind(Text(TextId::GuiStatusValidatingPrefix), 0U) == 0U ||
+            status_text_.rfind(Text(TextId::GuiStatusConnectingPrefix), 0U) == 0U ||
+            status_text_.rfind(Text(TextId::GuiStatusResumingPrefix), 0U) == 0U ||
+            status_text_.rfind(Text(TextId::GuiStatusPausingPrefix), 0U) == 0U) {
+            return Text(TextId::GuiCompactScanning);
         }
         constexpr std::size_t kMaximumStatusCharacters = 42U;
         if (status_text_.size() > kMaximumStatusCharacters) {
@@ -5102,10 +5174,10 @@ private:
         const SelectedFileSummary selected = SelectedFileTotals();
         const ResultTotals totals = DisplayedResultTotals();
         const std::array<std::wstring, 4U> statistic_texts = {{
-            L"已选",
-            L"组 " + std::to_wstring(SelectedGroupCount()) + L"/" + std::to_wstring(totals.groups),
-            L"文件 " + std::to_wstring(selected.count) + L"/" + std::to_wstring(totals.files),
-            L"体积 " + FormatByteCount(selected.bytes) + L"/" + FormatByteCount(totals.bytes),
+            Text(TextId::GuiStatusSelected),
+            FormatText(TextId::GuiStatusGroupsTemplate, {std::to_wstring(SelectedGroupCount()), std::to_wstring(totals.groups)}),
+            FormatText(TextId::GuiStatusFilesTemplate, {std::to_wstring(selected.count), std::to_wstring(totals.files)}),
+            FormatText(TextId::GuiStatusVolumeTemplate, {FormatByteCount(selected.bytes), FormatByteCount(totals.bytes)}),
         }};
 
         RECT status_client{};
@@ -5136,8 +5208,9 @@ private:
                 SB_SETPARTS,
                 static_cast<WPARAM>(compact_part_edges.size()),
                 reinterpret_cast<LPARAM>(compact_part_edges.data()));
-            const std::wstring compact_status = CompactStatusText() + L"  |  " + statistic_texts[0] + L"  " +
-                statistic_texts[1] + L"  " + statistic_texts[2] + L"  " + statistic_texts[3];
+            const std::wstring compact_status = FormatText(
+                TextId::GuiStatusCompactTemplate,
+                {CompactStatusText(), statistic_texts[0], statistic_texts[1], statistic_texts[2], statistic_texts[3]});
             SendMessageW(
                 status_,
                 SB_SETTEXTW,
@@ -5223,7 +5296,7 @@ private:
     bool preview_status_pressed_{};
     HFONT ui_font_{};
     ScanStatistics displayed_statistics_{};
-    std::wstring status_text_{L"就绪"};
+    std::wstring status_text_{Text(TextId::GuiReady)};
     HWND range_editor_window_{};
     HWND scan_diagnostics_window_{};
     HWND cleanup_selection_window_{};
@@ -5252,7 +5325,7 @@ private:
     std::wstring cleanup_session_id_{};
     std::map<std::wstring, std::uint64_t> selected_reclaimable_bytes_by_volume_{};
     std::vector<CleanupHistoryEntry> cleanup_history_entries_{};
-    std::wstring cleanup_history_summary_{L"本会话尚未执行回收站清理。"};
+    std::wstring cleanup_history_summary_{Text(TextId::GuiCleanupHistoryInitial)};
     ScanState displayed_control_state_{ScanState::Created};
     bool controls_state_initialized_{};
     std::unique_ptr<ScanSession> session_{};
@@ -5276,7 +5349,11 @@ int RunApplication(const HINSTANCE instance, const int show_command) {
 
     MainWindow window{};
     if (!window.Create(instance, show_command)) {
-        MessageBoxW(nullptr, L"无法创建 EveryTwins 主窗口。", kWindowTitle, MB_OK | MB_ICONERROR);
+        MessageBoxW(
+            nullptr,
+            Text(TextId::GuiMainWindowCreateFailed),
+            Text(TextId::AppTitle),
+            MB_OK | MB_ICONERROR);
         return 1;
     }
 

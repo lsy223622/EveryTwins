@@ -1,4 +1,5 @@
 #include "everytwins/scan_session.h"
+#include "everytwins/localization.h"
 
 #include "everytwins/byte_comparator.h"
 #include "everytwins/sample_hasher.h"
@@ -50,21 +51,21 @@ std::wstring DescribeSampleFailure(const SampleHashResult& result) {
     if (!result.message.empty()) {
         return result.message;
     }
-    return L"Sampling the candidate file failed.";
+    return Text(TextId::CoreScanSampleFailed);
 }
 
 std::wstring DescribeFullHashFailure(const FullHashResult& result) {
     if (!result.message.empty()) {
         return result.message;
     }
-    return L"Computing the complete BLAKE3 hash failed.";
+    return Text(TextId::CoreScanFullHashFailed);
 }
 
 std::wstring DescribeByteComparisonFailure(const ByteComparisonResult& result) {
     if (!result.message.empty()) {
         return result.message;
     }
-    return L"Comparing the full contents of candidate files failed.";
+    return Text(TextId::CoreScanByteComparisonFailed);
 }
 
 std::wstring FileNameKey(const FileMetadata& candidate) {
@@ -111,7 +112,7 @@ bool ScanSession::Start() {
         }
     }
 
-    SetState(ScanState::Discovering, L"正在连接 Everything 并获取候选文件…");
+    SetState(ScanState::Discovering, Text(TextId::CoreScanConnecting));
     worker_ = std::jthread([this](const std::stop_token stop_token) {
         Run(stop_token);
     });
@@ -140,7 +141,7 @@ void ScanSession::Resume() {
     }
     pause_condition_.notify_all();
     if (publish_scanning) {
-        Publish(ScanEventKind::StateChanged, L"正在验证重复内容…");
+        Publish(ScanEventKind::StateChanged, Text(TextId::CoreScanVerifying));
     }
 }
 
@@ -163,7 +164,7 @@ void ScanSession::RequestStop() {
     }
     pause_condition_.notify_all();
     if (publish_cancelling) {
-        Publish(ScanEventKind::StateChanged, L"正在停止扫描…");
+        Publish(ScanEventKind::StateChanged, Text(TextId::CoreScanStopping));
     }
 }
 
@@ -198,12 +199,12 @@ void ScanSession::Run(const std::stop_token stop_token) {
     }
 
     if (!WaitForWorkerPermission(stop_token)) {
-        SetState(ScanState::Cancelled, L"扫描已停止。");
-        Publish(ScanEventKind::Completed, L"扫描已停止。");
+        SetState(ScanState::Cancelled, Text(TextId::CoreScanStopped));
+        Publish(ScanEventKind::Completed, Text(TextId::CoreScanStopped));
         return;
     }
 
-    SetState(ScanState::Discovering, L"正在从 Everything 获取候选文件…");
+    SetState(ScanState::Discovering, Text(TextId::CoreScanDiscovering));
 
     GroupingOptions grouping_options{};
     grouping_options.scan_order = options_.query.scan_order;
@@ -263,8 +264,8 @@ void ScanSession::Run(const std::stop_token stop_token) {
     });
 
     if (stop_token.stop_requested()) {
-        SetState(ScanState::Cancelled, L"扫描已停止。");
-        Publish(ScanEventKind::Completed, L"扫描已停止。");
+        SetState(ScanState::Cancelled, Text(TextId::CoreScanStopped));
+        Publish(ScanEventKind::Completed, Text(TextId::CoreScanStopped));
         return;
     }
     if (!enumerated) {
@@ -282,8 +283,8 @@ void ScanSession::Run(const std::stop_token stop_token) {
             statistics.grouping = grouping_statistics;
         });
         if (stop_token.stop_requested()) {
-            SetState(ScanState::Cancelled, L"扫描已停止。");
-            Publish(ScanEventKind::Completed, L"扫描已停止。");
+            SetState(ScanState::Cancelled, Text(TextId::CoreScanStopped));
+            Publish(ScanEventKind::Completed, Text(TextId::CoreScanStopped));
             return;
         }
         if (finish_outcome == GroupingOutcome::Failed || group_callback_failed) {
@@ -292,8 +293,8 @@ void ScanSession::Run(const std::stop_token stop_token) {
         }
     }
 
-    SetState(ScanState::Completed, L"扫描完成。");
-    Publish(ScanEventKind::Completed, L"扫描完成。");
+    SetState(ScanState::Completed, Text(TextId::CoreScanCompleted));
+    Publish(ScanEventKind::Completed, Text(TextId::CoreScanCompleted));
 }
 
 bool ScanSession::ProcessSizeGroup(
@@ -304,7 +305,7 @@ bool ScanSession::ProcessSizeGroup(
         return false;
     }
 
-    SetState(ScanState::Scanning, L"正在验证重复内容…");
+    SetState(ScanState::Scanning, Text(TextId::CoreScanVerifying));
     UpdateStatistics([&](ScanStatistics& statistics) {
         ++statistics.candidate_groups_started;
         statistics.current_path.clear();
@@ -868,7 +869,7 @@ bool ScanSession::WaitForWorkerPermission(const std::stop_token stop_token) {
         }
     }
     if (publish_paused) {
-        Publish(ScanEventKind::StateChanged, L"扫描已暂停。");
+        Publish(ScanEventKind::StateChanged, Text(TextId::CoreScanPaused));
     }
 
     std::unique_lock lock(mutex_);
@@ -882,7 +883,7 @@ bool ScanSession::WaitForWorkerPermission(const std::stop_token stop_token) {
         state_ = ScanState::Scanning;
     }
     lock.unlock();
-    Publish(ScanEventKind::StateChanged, L"正在验证重复内容…");
+    Publish(ScanEventKind::StateChanged, Text(TextId::CoreScanVerifying));
     return true;
 }
 
@@ -933,7 +934,7 @@ void ScanSession::UpdateStatistics(const std::function<void(ScanStatistics&)>& u
 
 void ScanSession::Fail(std::wstring message) {
     if (message.empty()) {
-        message = L"扫描失败，未提供进一步的错误信息。";
+        message = Text(TextId::CoreScanFailedFallback);
     }
     SetState(ScanState::Failed, message);
     Publish(ScanEventKind::Failed, std::move(message));

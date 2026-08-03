@@ -1,4 +1,5 @@
 #include "everytwins/full_hasher.h"
+#include "everytwins/localization.h"
 
 #include "blake3_context.h"
 #include "file_identity_internal.h"
@@ -40,16 +41,16 @@ FullHashStatus StatusForFileError(const DWORD error_code) {
 
 void SetFileError(FullHashResult& result, const DWORD error_code, const wchar_t* operation) {
     const FullHashStatus status = StatusForFileError(error_code);
-    const std::wstring prefix = status == FullHashStatus::AccessDenied
-        ? L"Access was denied while "
+    const TextId message_id = status == FullHashStatus::AccessDenied
+        ? TextId::CoreWin32AccessDeniedTemplate
         : status == FullHashStatus::Unavailable
-            ? L"The candidate became unavailable while "
-            : L"I/O failed while ";
+            ? TextId::CoreWin32UnavailableTemplate
+            : TextId::CoreWin32IoTemplate;
     SetFailure(
         result,
         status,
         error_code,
-        prefix + operation + L". Win32 error " + std::to_wstring(error_code) + L".");
+        FormatText(message_id, {operation, std::to_wstring(error_code)}));
 }
 
 class ScopedHandle final {
@@ -126,11 +127,11 @@ FullHashResult FullFileHasher::HashInternal(
     FullHashResult result{};
     if (path.empty() || options_.read_buffer_bytes == 0U ||
         options_.read_buffer_bytes > kMaximumReadBufferBytes) {
-        SetFailure(result, FullHashStatus::InvalidOptions, ERROR_INVALID_PARAMETER, L"Invalid full-hash options or candidate path.");
+        SetFailure(result, FullHashStatus::InvalidOptions, ERROR_INVALID_PARAMETER, Text(TextId::CoreFullInvalidOptions));
         return result;
     }
     if (stop_token.stop_requested()) {
-        SetFailure(result, FullHashStatus::Cancelled, ERROR_CANCELLED, L"Full hashing was cancelled.");
+        SetFailure(result, FullHashStatus::Cancelled, ERROR_CANCELLED, Text(TextId::CoreFullCancelled));
         return result;
     }
 
@@ -143,7 +144,7 @@ FullHashResult FullFileHasher::HashInternal(
         FILE_ATTRIBUTE_NORMAL | FILE_FLAG_SEQUENTIAL_SCAN | FILE_FLAG_OPEN_REPARSE_POINT,
         nullptr);
     if (opened_file == INVALID_HANDLE_VALUE) {
-        SetFileError(result, ::GetLastError(), L"opening the candidate for full hashing");
+        SetFileError(result, ::GetLastError(), Text(TextId::CoreFullOpenCandidate));
         return result;
     }
     const ScopedHandle file(opened_file);
@@ -151,20 +152,24 @@ FullHashResult FullFileHasher::HashInternal(
     DWORD identity_error{};
     const FileIdentityReadStatus initial_status = ReadFileIdentity(file.get(), result.initial_identity, identity_error);
     if (initial_status == FileIdentityReadStatus::Unsupported) {
-        SetFailure(result, FullHashStatus::UnsupportedFile, identity_error, L"The candidate is a directory or reparse point.");
+        SetFailure(
+            result,
+            FullHashStatus::UnsupportedFile,
+            identity_error,
+            FormatText(TextId::CoreCandidateDirectoryTemplate, {Text(TextId::CoreFullOpenCandidate)}));
         return result;
     }
     if (initial_status == FileIdentityReadStatus::Failed) {
-        SetFileError(result, identity_error, L"reading the candidate identity for full hashing");
+        SetFileError(result, identity_error, Text(TextId::CoreFullReadIdentity));
         return result;
     }
     if (result.initial_identity.size != expected_size) {
-        SetFailure(result, FullHashStatus::ChangedDuringScan, ERROR_FILE_INVALID, L"The candidate size changed before full hashing started.");
+        SetFailure(result, FullHashStatus::ChangedDuringScan, ERROR_FILE_INVALID, Text(TextId::CoreFullChangedBeforeHash));
         return result;
     }
     if (expected_modified_time != nullptr &&
         !IsSameFileTime(result.initial_identity.modified_time, *expected_modified_time)) {
-        SetFailure(result, FullHashStatus::ChangedDuringScan, ERROR_FILE_INVALID, L"The candidate modification time changed before full hashing started.");
+        SetFailure(result, FullHashStatus::ChangedDuringScan, ERROR_FILE_INVALID, Text(TextId::CoreFullModifiedBeforeHash));
         return result;
     }
 
@@ -172,19 +177,19 @@ FullHashResult FullFileHasher::HashInternal(
     try {
         buffer.resize(options_.read_buffer_bytes);
     } catch (...) {
-        SetFailure(result, FullHashStatus::IoError, ERROR_NOT_ENOUGH_MEMORY, L"Could not allocate the full-hash buffer.");
+        SetFailure(result, FullHashStatus::IoError, ERROR_NOT_ENOUGH_MEMORY, Text(TextId::CoreFullAllocateBuffer));
         return result;
     }
 
     internal::Blake3Context hasher;
     if (progress_callback && !progress_callback(0U, result.initial_identity.size)) {
-        SetFailure(result, FullHashStatus::Cancelled, ERROR_CANCELLED, L"Full hashing was cancelled by the progress callback.");
+        SetFailure(result, FullHashStatus::Cancelled, ERROR_CANCELLED, Text(TextId::CoreFullCancelledByProgress));
         return result;
     }
 
     while (result.bytes_read < result.initial_identity.size) {
         if (stop_token.stop_requested()) {
-            SetFailure(result, FullHashStatus::Cancelled, ERROR_CANCELLED, L"Full hashing was cancelled.");
+            SetFailure(result, FullHashStatus::Cancelled, ERROR_CANCELLED, Text(TextId::CoreFullCancelled));
             return result;
         }
 
@@ -192,18 +197,18 @@ FullHashResult FullFileHasher::HashInternal(
         const DWORD request = static_cast<DWORD>(std::min<std::uint64_t>(remaining, buffer.size()));
         DWORD bytes_read{};
         if (!::ReadFile(file.get(), buffer.data(), request, &bytes_read, nullptr)) {
-            SetFileError(result, ::GetLastError(), L"reading the candidate for full hashing");
+            SetFileError(result, ::GetLastError(), Text(TextId::CoreFullReadCandidate));
             return result;
         }
         if (bytes_read == 0U) {
-            SetFailure(result, FullHashStatus::ChangedDuringScan, ERROR_HANDLE_EOF, L"The candidate ended before full hashing completed.");
+            SetFailure(result, FullHashStatus::ChangedDuringScan, ERROR_HANDLE_EOF, Text(TextId::CoreFullEnded));
             return result;
         }
 
         hasher.Add(buffer.data(), bytes_read);
         result.bytes_read += bytes_read;
         if (progress_callback && !progress_callback(result.bytes_read, result.initial_identity.size)) {
-            SetFailure(result, FullHashStatus::Cancelled, ERROR_CANCELLED, L"Full hashing was cancelled by the progress callback.");
+            SetFailure(result, FullHashStatus::Cancelled, ERROR_CANCELLED, Text(TextId::CoreFullCancelledByProgress));
             return result;
         }
     }
@@ -211,15 +216,19 @@ FullHashResult FullFileHasher::HashInternal(
     DWORD final_identity_error{};
     const FileIdentityReadStatus final_status = ReadFileIdentity(file.get(), result.final_identity, final_identity_error);
     if (final_status == FileIdentityReadStatus::Unsupported) {
-        SetFailure(result, FullHashStatus::UnsupportedFile, final_identity_error, L"The candidate became a directory or reparse point during full hashing.");
+        SetFailure(
+            result,
+            FullHashStatus::UnsupportedFile,
+            final_identity_error,
+            FormatText(TextId::CoreCandidateDirectoryTemplate, {Text(TextId::CoreFullRecheckIdentity)}));
         return result;
     }
     if (final_status == FileIdentityReadStatus::Failed) {
-        SetFileError(result, final_identity_error, L"rechecking the candidate identity after full hashing");
+        SetFileError(result, final_identity_error, Text(TextId::CoreFullRecheckIdentity));
         return result;
     }
     if (!result.initial_identity.IsSameFileVersion(result.final_identity)) {
-        SetFailure(result, FullHashStatus::ChangedDuringScan, ERROR_FILE_INVALID, L"The candidate changed during full hashing.");
+        SetFailure(result, FullHashStatus::ChangedDuringScan, ERROR_FILE_INVALID, Text(TextId::CoreFullChangedDuring));
         return result;
     }
 

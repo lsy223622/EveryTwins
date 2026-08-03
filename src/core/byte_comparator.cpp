@@ -1,4 +1,5 @@
 #include "everytwins/byte_comparator.h"
+#include "everytwins/localization.h"
 
 #include "file_identity_internal.h"
 
@@ -66,16 +67,16 @@ void SetFileError(
     const DWORD error_code,
     const wchar_t* operation) {
     const ByteComparisonStatus status = StatusForFileError(error_code);
-    const std::wstring prefix = status == ByteComparisonStatus::AccessDenied
-        ? L"Access was denied while "
+    const TextId message_id = status == ByteComparisonStatus::AccessDenied
+        ? TextId::CoreWin32AccessDeniedTemplate
         : status == ByteComparisonStatus::Unavailable
-            ? L"The candidate became unavailable while "
-            : L"I/O failed while ";
+            ? TextId::CoreWin32UnavailableTemplate
+            : TextId::CoreWin32IoTemplate;
     SetFailure(
         result,
         status,
         error_code,
-        prefix + operation + L". Win32 error " + std::to_wstring(error_code) + L".");
+        FormatText(message_id, {operation, std::to_wstring(error_code)}));
 }
 
 bool IsSameFileTime(const FILETIME& left, const FILETIME& right) {
@@ -97,7 +98,7 @@ bool ReadAndCheckIdentity(
             result,
             ByteComparisonStatus::UnsupportedFile,
             identity_error,
-            std::wstring(L"A candidate is a directory or reparse point while ") + operation + L".");
+            FormatText(TextId::CoreCandidateDirectoryTemplate, {operation}));
         return false;
     }
     if (status == FileIdentityReadStatus::Failed) {
@@ -109,7 +110,7 @@ bool ReadAndCheckIdentity(
             result,
             ByteComparisonStatus::ChangedDuringScan,
             ERROR_FILE_INVALID,
-            L"A candidate changed or was replaced since it was indexed by Everything.");
+            Text(TextId::CoreByteChangedIndexed));
         return false;
     }
     if (expected_identity != nullptr && !actual.IsSameFileVersion(*expected_identity)) {
@@ -117,7 +118,7 @@ bool ReadAndCheckIdentity(
             result,
             ByteComparisonStatus::ChangedDuringScan,
             ERROR_FILE_INVALID,
-            L"A candidate changed or was replaced since complete BLAKE3 verification.");
+            Text(TextId::CoreByteChangedAfterFullHash));
         return false;
     }
     return true;
@@ -170,11 +171,11 @@ ByteComparisonResult ByteComparator::CompareInternal(
             result,
             ByteComparisonStatus::InvalidOptions,
             ERROR_INVALID_PARAMETER,
-            L"Invalid byte-comparison options or candidates.");
+            Text(TextId::CoreByteInvalidOptions));
         return result;
     }
     if (stop_token.stop_requested()) {
-        SetFailure(result, ByteComparisonStatus::Cancelled, ERROR_CANCELLED, L"Byte comparison was cancelled.");
+        SetFailure(result, ByteComparisonStatus::Cancelled, ERROR_CANCELLED, Text(TextId::CoreByteCancelled));
         return result;
     }
 
@@ -191,13 +192,13 @@ ByteComparisonResult ByteComparator::CompareInternal(
 
     const HANDLE opened_first = open_candidate(first.path);
     if (opened_first == INVALID_HANDLE_VALUE) {
-        SetFileError(result, ::GetLastError(), L"opening the first candidate for byte comparison");
+        SetFileError(result, ::GetLastError(), Text(TextId::CoreByteOpenFirst));
         return result;
     }
     const ScopedHandle first_file(opened_first);
     const HANDLE opened_second = open_candidate(second.path);
     if (opened_second == INVALID_HANDLE_VALUE) {
-        SetFileError(result, ::GetLastError(), L"opening the second candidate for byte comparison");
+        SetFileError(result, ::GetLastError(), Text(TextId::CoreByteOpenSecond));
         return result;
     }
     const ScopedHandle second_file(opened_second);
@@ -208,14 +209,14 @@ ByteComparisonResult ByteComparator::CompareInternal(
             expected_first_identity,
             result.first_initial_identity,
             result,
-            L"reading the first candidate identity for byte comparison") ||
+            Text(TextId::CoreByteReadFirstIdentity)) ||
         !ReadAndCheckIdentity(
             second_file.get(),
             second,
             expected_second_identity,
             result.second_initial_identity,
             result,
-            L"reading the second candidate identity for byte comparison")) {
+            Text(TextId::CoreByteReadSecondIdentity))) {
         return result;
     }
 
@@ -229,7 +230,7 @@ ByteComparisonResult ByteComparator::CompareInternal(
             result,
             ByteComparisonStatus::IoError,
             ERROR_NOT_ENOUGH_MEMORY,
-            L"Could not allocate byte-comparison buffers.");
+            Text(TextId::CoreByteAllocateBuffers));
         return result;
     }
 
@@ -238,26 +239,26 @@ ByteComparisonResult ByteComparator::CompareInternal(
             result,
             ByteComparisonStatus::Cancelled,
             ERROR_CANCELLED,
-            L"Byte comparison was cancelled by the progress callback.");
+            Text(TextId::CoreByteCancelledByProgress));
         return result;
     }
 
     bool difference_found{};
     while (result.bytes_compared < first.size) {
         if (stop_token.stop_requested()) {
-            SetFailure(result, ByteComparisonStatus::Cancelled, ERROR_CANCELLED, L"Byte comparison was cancelled.");
+            SetFailure(result, ByteComparisonStatus::Cancelled, ERROR_CANCELLED, Text(TextId::CoreByteCancelled));
             return result;
         }
         const std::uint64_t remaining = first.size - result.bytes_compared;
         const DWORD request = static_cast<DWORD>(std::min<std::uint64_t>(remaining, first_buffer.size()));
         DWORD first_read{};
         if (!::ReadFile(first_file.get(), first_buffer.data(), request, &first_read, nullptr)) {
-            SetFileError(result, ::GetLastError(), L"reading the first candidate for byte comparison");
+            SetFileError(result, ::GetLastError(), Text(TextId::CoreByteReadFirst));
             return result;
         }
         DWORD second_read{};
         if (!::ReadFile(second_file.get(), second_buffer.data(), request, &second_read, nullptr)) {
-            SetFileError(result, ::GetLastError(), L"reading the second candidate for byte comparison");
+            SetFileError(result, ::GetLastError(), Text(TextId::CoreByteReadSecond));
             return result;
         }
         if (first_read == 0U || second_read == 0U || first_read != second_read) {
@@ -265,7 +266,7 @@ ByteComparisonResult ByteComparator::CompareInternal(
                 result,
                 ByteComparisonStatus::ChangedDuringScan,
                 ERROR_HANDLE_EOF,
-                L"A candidate ended or changed during byte comparison.");
+                Text(TextId::CoreByteEndedOrChanged));
             return result;
         }
 
@@ -279,7 +280,7 @@ ByteComparisonResult ByteComparator::CompareInternal(
                 result,
                 ByteComparisonStatus::Cancelled,
                 ERROR_CANCELLED,
-                L"Byte comparison was cancelled by the progress callback.");
+                Text(TextId::CoreByteCancelledByProgress));
             return result;
         }
     }
@@ -290,14 +291,14 @@ ByteComparisonResult ByteComparator::CompareInternal(
             expected_first_identity,
             result.first_final_identity,
             result,
-            L"rechecking the first candidate identity after byte comparison") ||
+            Text(TextId::CoreByteRecheckFirstIdentity)) ||
         !ReadAndCheckIdentity(
             second_file.get(),
             second,
             expected_second_identity,
             result.second_final_identity,
             result,
-            L"rechecking the second candidate identity after byte comparison")) {
+            Text(TextId::CoreByteRecheckSecondIdentity))) {
         return result;
     }
 
@@ -307,7 +308,7 @@ ByteComparisonResult ByteComparator::CompareInternal(
             result,
             ByteComparisonStatus::ChangedDuringScan,
             ERROR_FILE_INVALID,
-            L"A candidate changed during byte comparison.");
+            Text(TextId::CoreByteChangedDuring));
         return result;
     }
 
