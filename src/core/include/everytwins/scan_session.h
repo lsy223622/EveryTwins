@@ -7,6 +7,7 @@
 #include <chrono>
 #include <condition_variable>
 #include <cstdint>
+#include <deque>
 #include <filesystem>
 #include <functional>
 #include <memory>
@@ -159,13 +160,21 @@ public:
     [[nodiscard]] ScanStatistics statistics() const;
 
 private:
+    struct PendingEvent final {
+        ScanEventSink sink{};
+        ScanEvent event{};
+    };
+
     void Run(std::stop_token stop_token);
     [[nodiscard]] bool ProcessSizeGroup(
         const SizeCandidateGroup& group,
         std::stop_token stop_token,
         GroupingError& error);
     [[nodiscard]] bool WaitForWorkerPermission(std::stop_token stop_token);
-    void SetState(ScanState state, std::wstring message = {});
+    void SetState(
+        ScanState state,
+        std::wstring message = {},
+        ScanEventKind kind = ScanEventKind::StateChanged);
     void Publish(
         ScanEventKind kind,
         std::wstring message = {},
@@ -174,6 +183,17 @@ private:
     void PublishProgressIfDue(bool force = false);
     void UpdateStatistics(const std::function<void(ScanStatistics&)>& update);
     void Fail(std::wstring message);
+    [[nodiscard]] PendingEvent MakeEventLocked(
+        ScanEventKind kind,
+        std::wstring message = {},
+        std::shared_ptr<const DuplicateGroup> duplicate_group = {},
+        std::filesystem::path file_path = {}) const;
+    void QueueEventLocked(
+        ScanEventKind kind,
+        std::wstring message = {},
+        std::shared_ptr<const DuplicateGroup> duplicate_group = {},
+        std::filesystem::path file_path = {});
+    void DispatchEvents();
 
     ScanOptions options_{};
     ScanEventSink event_sink_{};
@@ -182,7 +202,10 @@ private:
     std::condition_variable_any pause_condition_{};
     std::jthread worker_{};
     ScanState state_{ScanState::Created};
+    std::wstring state_message_{};
     ScanStatistics statistics_{};
+    std::deque<PendingEvent> pending_events_{};
+    bool dispatching_events_{};
     bool pause_requested_{};
     std::uint64_t next_duplicate_group_id_{1U};
     std::chrono::steady_clock::time_point last_progress_publish_{};

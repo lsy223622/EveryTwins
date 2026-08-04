@@ -87,6 +87,35 @@ std::wstring BucketKey(
     return fingerprint + L'\x1f' + FileNameKey(candidate);
 }
 
+[[nodiscard]] bool CanTransition(const ScanState current, const ScanState next) {
+    if (current == next) {
+        return current != ScanState::Completed && current != ScanState::Cancelled &&
+               current != ScanState::Failed;
+    }
+    switch (current) {
+    case ScanState::Created:
+        return next == ScanState::Discovering || next == ScanState::Failed;
+    case ScanState::Discovering:
+        return next == ScanState::Scanning || next == ScanState::Paused ||
+               next == ScanState::Cancelling || next == ScanState::Completed ||
+               next == ScanState::Cancelled || next == ScanState::Failed;
+    case ScanState::Scanning:
+        return next == ScanState::Paused || next == ScanState::Cancelling ||
+               next == ScanState::Completed || next == ScanState::Cancelled ||
+               next == ScanState::Failed;
+    case ScanState::Paused:
+        return next == ScanState::Scanning || next == ScanState::Cancelling ||
+               next == ScanState::Cancelled || next == ScanState::Failed;
+    case ScanState::Cancelling:
+        return next == ScanState::Cancelled;
+    case ScanState::Completed:
+    case ScanState::Cancelled:
+    case ScanState::Failed:
+        return false;
+    }
+    return false;
+}
+
 } // namespace
 
 ScanSession::ScanSession(
@@ -111,12 +140,20 @@ bool ScanSession::Start() {
         if (state_ != ScanState::Created) {
             return false;
         }
+        state_ = ScanState::Discovering;
+        state_message_ = Text(TextId::CoreScanConnecting);
+        QueueEventLocked(ScanEventKind::StateChanged, state_message_);
     }
-
-    SetState(ScanState::Discovering, Text(TextId::CoreScanConnecting));
-    worker_ = std::jthread([this](const std::stop_token stop_token) {
-        Run(stop_token);
-    });
+    DispatchEvents();
+    {
+        std::scoped_lock lock(mutex_);
+        worker_ = std::jthread([this](const std::stop_token stop_token) {
+            Run(stop_token);
+        });
+        if (state_ == ScanState::Cancelling) {
+            worker_.request_stop();
+        }
+    }
     return true;
 }
 
@@ -128,7 +165,7 @@ void ScanSession::RequestPause() {
 }
 
 void ScanSession::Resume() {
-    bool publish_scanning{};
+    bool publish_resumed{};
     {
         std::scoped_lock lock(mutex_);
         if (!pause_requested_ && state_ != ScanState::Paused) {
@@ -137,12 +174,14 @@ void ScanSession::Resume() {
         pause_requested_ = false;
         if (state_ == ScanState::Paused) {
             state_ = ScanState::Scanning;
-            publish_scanning = true;
+            state_message_ = Text(TextId::CoreScanVerifying);
+            QueueEventLocked(ScanEventKind::StateChanged, state_message_);
+            publish_resumed = true;
         }
     }
     pause_condition_.notify_all();
-    if (publish_scanning) {
-        Publish(ScanEventKind::StateChanged, Text(TextId::CoreScanVerifying));
+    if (publish_resumed) {
+        DispatchEvents();
     }
 }
 
@@ -157,6 +196,8 @@ void ScanSession::RequestStop() {
         pause_requested_ = false;
         if (state_ != ScanState::Cancelling) {
             state_ = ScanState::Cancelling;
+            state_message_ = Text(TextId::CoreScanStopping);
+            QueueEventLocked(ScanEventKind::StateChanged, state_message_);
             publish_cancelling = true;
         }
         if (worker_.joinable()) {
@@ -165,7 +206,7 @@ void ScanSession::RequestStop() {
     }
     pause_condition_.notify_all();
     if (publish_cancelling) {
-        Publish(ScanEventKind::StateChanged, Text(TextId::CoreScanStopping));
+        DispatchEvents();
     }
 }
 
@@ -200,8 +241,10 @@ void ScanSession::Run(const std::stop_token stop_token) {
     }
 
     if (!WaitForWorkerPermission(stop_token)) {
-        SetState(ScanState::Cancelled, Text(TextId::CoreScanStopped));
-        Publish(ScanEventKind::Completed, Text(TextId::CoreScanStopped));
+        SetState(
+            ScanState::Cancelled,
+            Text(TextId::CoreScanStopped),
+            ScanEventKind::Completed);
         return;
     }
 
@@ -265,8 +308,10 @@ void ScanSession::Run(const std::stop_token stop_token) {
     });
 
     if (stop_token.stop_requested()) {
-        SetState(ScanState::Cancelled, Text(TextId::CoreScanStopped));
-        Publish(ScanEventKind::Completed, Text(TextId::CoreScanStopped));
+        SetState(
+            ScanState::Cancelled,
+            Text(TextId::CoreScanStopped),
+            ScanEventKind::Completed);
         return;
     }
     if (!enumerated) {
@@ -284,8 +329,10 @@ void ScanSession::Run(const std::stop_token stop_token) {
             statistics.grouping = grouping_statistics;
         });
         if (stop_token.stop_requested()) {
-            SetState(ScanState::Cancelled, Text(TextId::CoreScanStopped));
-            Publish(ScanEventKind::Completed, Text(TextId::CoreScanStopped));
+            SetState(
+                ScanState::Cancelled,
+                Text(TextId::CoreScanStopped),
+                ScanEventKind::Completed);
             return;
         }
         if (finish_outcome == GroupingOutcome::Failed || group_callback_failed) {
@@ -294,8 +341,17 @@ void ScanSession::Run(const std::stop_token stop_token) {
         }
     }
 
-    SetState(ScanState::Completed, Text(TextId::CoreScanCompleted));
-    Publish(ScanEventKind::Completed, Text(TextId::CoreScanCompleted));
+    if (stop_token.stop_requested() || state() == ScanState::Cancelling) {
+        SetState(
+            ScanState::Cancelled,
+            Text(TextId::CoreScanStopped),
+            ScanEventKind::Completed);
+    } else {
+        SetState(
+            ScanState::Completed,
+            Text(TextId::CoreScanCompleted),
+            ScanEventKind::Completed);
+    }
 }
 
 bool ScanSession::ProcessSizeGroup(
@@ -770,11 +826,13 @@ bool ScanSession::WaitForWorkerPermission(const std::stop_token stop_token) {
         }
         if (state_ != ScanState::Paused) {
             state_ = ScanState::Paused;
+            state_message_ = Text(TextId::CoreScanPaused);
+            QueueEventLocked(ScanEventKind::StateChanged, state_message_);
             publish_paused = true;
         }
     }
     if (publish_paused) {
-        Publish(ScanEventKind::StateChanged, Text(TextId::CoreScanPaused));
+        DispatchEvents();
     }
 
     std::unique_lock lock(mutex_);
@@ -784,20 +842,34 @@ bool ScanSession::WaitForWorkerPermission(const std::stop_token stop_token) {
     if (!resumed || stop_token.stop_requested()) {
         return false;
     }
-    if (state_ == ScanState::Paused) {
-        state_ = ScanState::Scanning;
-    }
-    lock.unlock();
-    Publish(ScanEventKind::StateChanged, Text(TextId::CoreScanVerifying));
     return true;
 }
 
-void ScanSession::SetState(const ScanState state, std::wstring message) {
+void ScanSession::SetState(
+    const ScanState state,
+    std::wstring message,
+    const ScanEventKind kind) {
     {
         std::scoped_lock lock(mutex_);
-        state_ = state;
+        ScanState target_state = state;
+        ScanEventKind target_kind = kind;
+        if (state_ == ScanState::Cancelling &&
+            (target_state == ScanState::Completed || target_state == ScanState::Failed)) {
+            target_state = ScanState::Cancelled;
+            target_kind = ScanEventKind::Completed;
+            message = Text(TextId::CoreScanStopped);
+        }
+        if (state_ == target_state && state_message_ == message) {
+            return;
+        }
+        if (!CanTransition(state_, target_state)) {
+            return;
+        }
+        state_ = target_state;
+        state_message_ = message;
+        QueueEventLocked(target_kind, std::move(message));
     }
-    Publish(ScanEventKind::StateChanged, std::move(message));
+    DispatchEvents();
 }
 
 void ScanSession::Publish(
@@ -805,21 +877,15 @@ void ScanSession::Publish(
     std::wstring message,
     std::shared_ptr<const DuplicateGroup> duplicate_group,
     std::filesystem::path file_path) {
-    ScanEventSink sink;
-    ScanEvent event{};
     {
         std::scoped_lock lock(mutex_);
-        sink = event_sink_;
-        event.kind = kind;
-        event.state = state_;
-        event.statistics = statistics_;
-        event.duplicate_group = std::move(duplicate_group);
-        event.file_path = std::move(file_path);
-        event.message = std::move(message);
+        QueueEventLocked(
+            kind,
+            std::move(message),
+            std::move(duplicate_group),
+            std::move(file_path));
     }
-    if (sink) {
-        sink(event);
-    }
+    DispatchEvents();
 }
 
 void ScanSession::PublishProgressIfDue(const bool force) {
@@ -838,11 +904,79 @@ void ScanSession::UpdateStatistics(const std::function<void(ScanStatistics&)>& u
 }
 
 void ScanSession::Fail(std::wstring message) {
+    if (state() == ScanState::Cancelling) {
+        SetState(
+            ScanState::Cancelled,
+            Text(TextId::CoreScanStopped),
+            ScanEventKind::Completed);
+        return;
+    }
     if (message.empty()) {
         message = Text(TextId::CoreScanFailedFallback);
     }
-    SetState(ScanState::Failed, message);
-    Publish(ScanEventKind::Failed, std::move(message));
+    SetState(ScanState::Failed, std::move(message), ScanEventKind::Failed);
+}
+
+ScanSession::PendingEvent ScanSession::MakeEventLocked(
+    const ScanEventKind kind,
+    std::wstring message,
+    std::shared_ptr<const DuplicateGroup> duplicate_group,
+    std::filesystem::path file_path) const {
+    PendingEvent pending{};
+    pending.sink = event_sink_;
+    pending.event.kind = kind;
+    pending.event.state = state_;
+    pending.event.statistics = statistics_;
+    pending.event.duplicate_group = std::move(duplicate_group);
+    pending.event.file_path = std::move(file_path);
+    pending.event.message = std::move(message);
+    return pending;
+}
+
+void ScanSession::QueueEventLocked(
+    const ScanEventKind kind,
+    std::wstring message,
+    std::shared_ptr<const DuplicateGroup> duplicate_group,
+    std::filesystem::path file_path) {
+    pending_events_.push_back(MakeEventLocked(
+        kind,
+        std::move(message),
+        std::move(duplicate_group),
+        std::move(file_path)));
+}
+
+void ScanSession::DispatchEvents() {
+    {
+        std::scoped_lock lock(mutex_);
+        if (dispatching_events_) {
+            return;
+        }
+        dispatching_events_ = true;
+    }
+
+    for (;;) {
+        PendingEvent pending{};
+        {
+            std::scoped_lock lock(mutex_);
+            if (pending_events_.empty()) {
+                dispatching_events_ = false;
+                return;
+            }
+            pending = std::move(pending_events_.front());
+            pending_events_.pop_front();
+        }
+
+        if (!pending.sink) {
+            continue;
+        }
+        try {
+            pending.sink(pending.event);
+        } catch (...) {
+            std::scoped_lock lock(mutex_);
+            dispatching_events_ = false;
+            throw;
+        }
+    }
 }
 
 } // namespace everytwins

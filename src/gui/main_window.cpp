@@ -14,6 +14,7 @@
 
 #include <algorithm>
 #include <array>
+#include <atomic>
 #include <chrono>
 #include <cctype>
 #include <condition_variable>
@@ -246,6 +247,54 @@ const ResultColumnSpec kResultColumns[] = {
     return value;
 }
 
+struct WindowPlacement final {
+    HWND window{};
+    int x{};
+    int y{};
+    int width{};
+    int height{};
+};
+
+template <std::size_t Count>
+void ApplyWindowPlacements(const std::array<WindowPlacement, Count>& placements) {
+    HDWP batch = BeginDeferWindowPos(static_cast<int>(Count));
+    if (batch != nullptr) {
+        for (const WindowPlacement& placement : placements) {
+            if (placement.window == nullptr) {
+                continue;
+            }
+            batch = DeferWindowPos(
+                batch,
+                placement.window,
+                nullptr,
+                placement.x,
+                placement.y,
+                placement.width,
+                placement.height,
+                SWP_NOACTIVATE | SWP_NOOWNERZORDER | SWP_NOZORDER);
+            if (batch == nullptr) {
+                break;
+            }
+        }
+        if (batch != nullptr && EndDeferWindowPos(batch) != FALSE) {
+            return;
+        }
+    }
+
+    for (const WindowPlacement& placement : placements) {
+        if (placement.window != nullptr) {
+            SetWindowPos(
+                placement.window,
+                nullptr,
+                placement.x,
+                placement.y,
+                placement.width,
+                placement.height,
+                SWP_NOACTIVATE | SWP_NOOWNERZORDER | SWP_NOZORDER);
+        }
+    }
+}
+
 struct RangeEditorResult final {
     std::vector<std::filesystem::path> include_paths{};
     std::vector<std::filesystem::path> exclude_paths{};
@@ -305,6 +354,13 @@ enum class ResultCheckState {
     Checked,
 };
 
+enum class ScanControlState {
+    Idle,
+    Active,
+    Paused,
+    Cancelling,
+};
+
 struct ResultDisplayRow final {
     ResultRowKind kind{ResultRowKind::Group};
     std::size_t group_index{};
@@ -330,6 +386,12 @@ struct PreviewData final {
     std::wstring created{};
     std::wstring modified{};
     HBITMAP bitmap{};
+};
+
+struct PreviewRequest final {
+    FileMetadata file{};
+    std::uint64_t generation{};
+    int thumbnail_side{};
 };
 
 struct PreviewSelectionKey final {
@@ -401,7 +463,7 @@ public:
     [[nodiscard]] bool Create() {
         WNDCLASSEXW window_class{};
         window_class.cbSize = sizeof(window_class);
-        window_class.style = CS_HREDRAW | CS_VREDRAW;
+        window_class.style = 0;
         window_class.lpfnWndProc = WindowProcedure;
         window_class.hInstance = GetModuleHandleW(nullptr);
         window_class.hCursor = LoadCursorW(nullptr, IDC_ARROW);
@@ -471,15 +533,16 @@ private:
         case WM_DPICHANGED: {
             UpdateUiFont(HIWORD(w_param));
             const auto* suggested = reinterpret_cast<const RECT*>(l_param);
-            SetWindowPos(
+            if (SetWindowPos(
                 window_,
                 nullptr,
                 suggested->left,
                 suggested->top,
                 suggested->right - suggested->left,
                 suggested->bottom - suggested->top,
-                SWP_NOZORDER | SWP_NOACTIVATE);
-            LayoutControls();
+                SWP_NOZORDER | SWP_NOACTIVATE) == FALSE) {
+                LayoutControls();
+            }
             return 0;
         }
         case WM_SETTINGCHANGE:
@@ -854,7 +917,7 @@ public:
     [[nodiscard]] bool Create() {
         WNDCLASSEXW window_class{};
         window_class.cbSize = sizeof(window_class);
-        window_class.style = CS_HREDRAW | CS_VREDRAW;
+        window_class.style = 0;
         window_class.lpfnWndProc = WindowProcedure;
         window_class.hInstance = GetModuleHandleW(nullptr);
         window_class.hCursor = LoadCursorW(nullptr, IDC_ARROW);
@@ -922,15 +985,16 @@ private:
         case WM_DPICHANGED: {
             UpdateUiFont(HIWORD(w_param));
             const auto* suggested = reinterpret_cast<const RECT*>(l_param);
-            SetWindowPos(
+            if (SetWindowPos(
                 window_,
                 nullptr,
                 suggested->left,
                 suggested->top,
                 suggested->right - suggested->left,
                 suggested->bottom - suggested->top,
-                SWP_NOZORDER | SWP_NOACTIVATE);
-            LayoutControls();
+                SWP_NOZORDER | SWP_NOACTIVATE) == FALSE) {
+                LayoutControls();
+            }
             return 0;
         }
         case WM_SETTINGCHANGE:
@@ -1255,7 +1319,7 @@ public:
     [[nodiscard]] bool Create() {
         WNDCLASSEXW window_class{};
         window_class.cbSize = sizeof(window_class);
-        window_class.style = CS_HREDRAW | CS_VREDRAW;
+        window_class.style = 0;
         window_class.lpfnWndProc = WindowProcedure;
         window_class.hInstance = GetModuleHandleW(nullptr);
         window_class.hCursor = LoadCursorW(nullptr, IDC_ARROW);
@@ -1341,15 +1405,16 @@ private:
         case WM_DPICHANGED: {
             UpdateUiFont(HIWORD(w_param));
             const auto* suggested = reinterpret_cast<const RECT*>(l_param);
-            SetWindowPos(
+            if (SetWindowPos(
                 window_,
                 nullptr,
                 suggested->left,
                 suggested->top,
                 suggested->right - suggested->left,
                 suggested->bottom - suggested->top,
-                SWP_NOZORDER | SWP_NOACTIVATE);
-            LayoutControls();
+                SWP_NOZORDER | SWP_NOACTIVATE) == FALSE) {
+                LayoutControls();
+            }
             return 0;
         }
         case WM_SETTINGCHANGE:
@@ -1560,7 +1625,7 @@ private:
 class MainWindow final {
 public:
     ~MainWindow() {
-        StopPreviewWorker();
+        ShutdownPreviewWorker();
         if (preview_bitmap_ != nullptr) {
             DeleteObject(preview_bitmap_);
             preview_bitmap_ = nullptr;
@@ -1577,7 +1642,7 @@ public:
     [[nodiscard]] bool Create(const HINSTANCE instance, const int show_command) {
         const WNDCLASSEXW window_class{
             sizeof(window_class),
-            CS_HREDRAW | CS_VREDRAW,
+            0,
             WindowProcedure,
             0,
             0,
@@ -1649,15 +1714,16 @@ private:
             UpdateUiFont(HIWORD(w_param));
             RebuildResultStateImageList(HIWORD(w_param));
             const auto* suggested = reinterpret_cast<const RECT*>(l_param);
-            SetWindowPos(
+            if (SetWindowPos(
                 hwnd_,
                 nullptr,
                 suggested->left,
                 suggested->top,
                 suggested->right - suggested->left,
                 suggested->bottom - suggested->top,
-                SWP_NOZORDER | SWP_NOACTIVATE);
-            LayoutControls();
+                SWP_NOZORDER | SWP_NOACTIVATE) == FALSE) {
+                LayoutControls();
+            }
             return 0;
         }
         case WM_SETTINGCHANGE:
@@ -1769,6 +1835,7 @@ private:
                 custom_exclude_paths_ = std::move(result->exclude_paths);
                 SendMessageW(scope_combo_, CB_SETCURSEL, 2, 0);
                 UpdateScopeControls();
+                LayoutControls();
             }
             return 0;
         }
@@ -1803,7 +1870,7 @@ private:
             }
             StopCleanupAndDiscardPendingEvents();
             StopSessionAndDiscardPendingEvents();
-            StopPreviewWorker();
+            ShutdownPreviewWorker();
             DiscardPendingPreviewMessages();
             if (ui_font_ != nullptr) {
                 DeleteObject(ui_font_);
@@ -1821,7 +1888,7 @@ private:
         UpdateUiFont(GetDpiForWindow(hwnd_));
         WNDCLASSEXW preview_class{};
         preview_class.cbSize = sizeof(preview_class);
-        preview_class.style = CS_HREDRAW | CS_VREDRAW;
+        preview_class.style = 0;
         preview_class.lpfnWndProc = PreviewPaneWindowProcedure;
         preview_class.hInstance = GetModuleHandleW(nullptr);
         preview_class.hCursor = LoadCursorW(nullptr, IDC_ARROW);
@@ -2043,7 +2110,6 @@ private:
 
         CreateApplicationMenu();
         SetControlsForState(ScanState::Created);
-        UpdateScopeControls();
         LayoutControls();
         return true;
     }
@@ -2449,7 +2515,15 @@ private:
             : second_row_y + row_height + gap;
         const int verification_x = verification_fits_second_row ? verification_label_x : margin;
         const int controls_bottom = verification_y + row_height;
-        SendMessageW(status_, SB_SETMINHEIGHT, row_height, 0);
+        if (applied_row_height_ != row_height) {
+            applied_row_height_ = row_height;
+            SetComboBoxSelectionHeight(scope_combo_, row_height);
+            SetComboBoxSelectionHeight(scope_path_, row_height);
+            SetComboBoxSelectionHeight(minimum_size_combo_, row_height);
+            SetComboBoxSelectionHeight(scan_order_combo_, row_height);
+            SetComboBoxSelectionHeight(verification_combo_, row_height);
+            SendMessageW(status_, SB_SETMINHEIGHT, row_height, 0);
+        }
         SendMessageW(status_, WM_SIZE, 0, 0);
         UpdateStatusBar();
         RECT status_rect{};
@@ -2465,53 +2539,42 @@ private:
         const int visible_preview_width = preview_fits ? preview_width : 0;
         const int visible_splitter_width = preview_fits ? splitter_width : 0;
         const int list_width = (std::max)(0, client_width - visible_preview_width - visible_splitter_width);
-
-        SetComboBoxSelectionHeight(scope_combo_, row_height);
-        SetComboBoxSelectionHeight(scope_path_, row_height);
-        SetComboBoxSelectionHeight(minimum_size_combo_, row_height);
-        SetComboBoxSelectionHeight(scan_order_combo_, row_height);
-        SetComboBoxSelectionHeight(verification_combo_, row_height);
-
-        MoveWindow(scope_label_, margin, first_row_y, scope_label_width, row_height, TRUE);
-        MoveWindow(scope_combo_, margin + scope_label_width, first_row_y, scope_width, row_height, TRUE);
         const int path_x = margin + scope_label_width + scope_width + gap;
         const LRESULT scope_selection = SendMessageW(scope_combo_, CB_GETCURSEL, 0, 0);
         const bool specific_folder = scope_selection == 1;
         const bool custom_range = scope_selection == 2;
         const int action_width = specific_folder ? browse_width : custom_range ? edit_range_width : 0;
         const int path_width = (std::max)(0, right - path_x - action_width - (action_width > 0 ? gap : 0));
-        MoveWindow(scope_path_, path_x, first_row_y, path_width, row_height, TRUE);
-        MoveWindow(
-            browse_button_,
-            right - browse_width,
-            first_row_y,
-            browse_width,
-            row_height,
-            TRUE);
-        MoveWindow(edit_range_button_, right - edit_range_width, first_row_y, edit_range_width, row_height, TRUE);
+        const int preview_x = list_width + visible_splitter_width;
+        const std::array<WindowPlacement, 14U> main_placements{{
+            {scope_label_, margin, first_row_y, scope_label_width, row_height},
+            {scope_combo_, margin + scope_label_width, first_row_y, scope_width, row_height},
+            {scope_path_, path_x, first_row_y, path_width, row_height},
+            {browse_button_, right - browse_width, first_row_y, browse_width, row_height},
+            {edit_range_button_, right - edit_range_width, first_row_y, edit_range_width, row_height},
+            {minimum_size_label_, margin, second_row_y, minimum_size_label_width, row_height},
+            {minimum_size_combo_, minimum_combo_x, second_row_y, minimum_combo_width, row_height},
+            {match_file_name_, match_file_name_x, second_row_y, match_file_name_width, row_height},
+            {scan_order_label_, order_label_x, second_row_y, scan_order_label_width, row_height},
+            {scan_order_combo_, order_combo_x, second_row_y, order_combo_width, row_height},
+            {verification_label_, verification_x, verification_y, verification_label_width, row_height},
+            {verification_combo_, verification_x + verification_label_width, verification_y, verification_combo_width, row_height},
+            // The virtual result list remains flush with the client edges, as
+            // in Everything, rather than floating inside another panel.
+            {results_, 0, list_y, list_width, body_height},
+            {preview_pane_, preview_x, list_y, visible_preview_width, body_height},
+        }};
+        ApplyWindowPlacements(main_placements);
 
-        MoveWindow(minimum_size_label_, margin, second_row_y, minimum_size_label_width, row_height, TRUE);
-        MoveWindow(minimum_size_combo_, minimum_combo_x, second_row_y, minimum_combo_width, row_height, TRUE);
-        MoveWindow(match_file_name_, match_file_name_x, second_row_y, match_file_name_width, row_height, TRUE);
-        MoveWindow(scan_order_label_, order_label_x, second_row_y, scan_order_label_width, row_height, TRUE);
-        MoveWindow(scan_order_combo_, order_combo_x, second_row_y, order_combo_width, row_height, TRUE);
-        MoveWindow(verification_label_, verification_x, verification_y, verification_label_width, row_height, TRUE);
-        MoveWindow(verification_combo_, verification_x + verification_label_width, verification_y, verification_combo_width, row_height, TRUE);
-
-        // The virtual result list is the main window body. Keep it flush with
-        // the client edges so the layout reads like Everything rather than a
-        // bordered panel floating inside a metrics area.
-        MoveWindow(results_, 0, list_y, list_width, body_height, TRUE);
-        ShowWindow(preview_pane_, preview_fits ? SW_SHOWNA : SW_HIDE);
+        const bool preview_was_visible = IsWindowVisible(preview_pane_) != FALSE;
+        if (preview_was_visible != preview_fits) {
+            ShowWindow(preview_pane_, preview_fits ? SW_SHOWNA : SW_HIDE);
+        }
         if (preview_fits) {
-            const int preview_x = list_width + visible_splitter_width;
-            MoveWindow(preview_pane_, preview_x, list_y, visible_preview_width, body_height, TRUE);
             RECT preview_client{};
             GetClientRect(preview_pane_, &preview_client);
             const int preview_padding = ScaleForDpi(12, dpi);
             const int preview_inner_width = (std::max)(0, static_cast<int>(preview_client.right) - 2 * preview_padding);
-            const int previous_thumbnail_request_width = preview_thumbnail_request_width_;
-            preview_thumbnail_request_width_ = preview_inner_width;
             const int thumbnail_gap = gap;
             const int thumbnail_y = preview_padding;
             const int detail_height = (std::max)(MeasureTextHeight() + ScaleForDpi(4, dpi), row_height);
@@ -2522,30 +2585,31 @@ private:
                     0,
                     static_cast<int>(preview_client.bottom) - thumbnail_y - preview_padding -
                         detail_space - thumbnail_gap));
-            MoveWindow(
-                preview_thumbnail_,
-                preview_padding,
-                thumbnail_y,
-                preview_inner_width,
-                thumbnail_height,
-                TRUE);
-            int details_y = thumbnail_y + thumbnail_height + gap;
-            for (const HWND detail : {
-                     preview_name_,
-                     preview_type_,
-                     preview_size_,
-                     preview_location_,
-                     preview_created_,
-                     preview_modified_}) {
-                MoveWindow(detail, preview_padding, details_y, preview_inner_width, detail_height, TRUE);
-                details_y += detail_height;
-            }
-            if (previous_thumbnail_request_width != 0 &&
-                previous_thumbnail_request_width != preview_inner_width) {
+            const int previous_thumbnail_request_side = preview_thumbnail_request_side_;
+            preview_thumbnail_request_side_ = (std::min)(preview_inner_width, thumbnail_height);
+            const int details_y = thumbnail_y + thumbnail_height + gap;
+            const std::array<WindowPlacement, 7U> preview_placements{{
+                {preview_thumbnail_, preview_padding, thumbnail_y, preview_inner_width, thumbnail_height},
+                {preview_name_, preview_padding, details_y, preview_inner_width, detail_height},
+                {preview_type_, preview_padding, details_y + detail_height, preview_inner_width, detail_height},
+                {preview_size_, preview_padding, details_y + detail_height * 2, preview_inner_width, detail_height},
+                {preview_location_, preview_padding, details_y + detail_height * 3, preview_inner_width, detail_height},
+                {preview_created_, preview_padding, details_y + detail_height * 4, preview_inner_width, detail_height},
+                {preview_modified_, preview_padding, details_y + detail_height * 5, preview_inner_width, detail_height},
+            }};
+            ApplyWindowPlacements(preview_placements);
+            if (previous_thumbnail_request_side != preview_thumbnail_request_side_) {
                 UpdatePreviewFromSelection();
             }
         } else {
-            preview_thumbnail_request_width_ = 0;
+            const bool preview_had_request = preview_request_side_ != 0 ||
+                                             preview_selection_key_.has_value();
+            preview_thumbnail_request_side_ = 0;
+            if (preview_had_request) {
+                CancelPendingPreviewRequests();
+            }
+            preview_selection_key_.reset();
+            preview_request_side_ = 0;
         }
     }
 
@@ -2556,7 +2620,6 @@ private:
             const RECT icon_rect = PreviewStatusIconRect();
             InvalidateRect(status_, &icon_rect, FALSE);
         }
-        UpdatePreviewFromSelection();
     }
 
     void HandleCommand(const int command, const int notification) {
@@ -2594,6 +2657,7 @@ private:
         case kControlScope:
             if (notification == CBN_SELCHANGE) {
                 UpdateScopeControls();
+                LayoutControls();
             }
             return;
         case kControlScopePath:
@@ -2790,8 +2854,9 @@ private:
     }
 
     void ClearPreview() {
+        CancelPendingPreviewRequests();
         preview_selection_key_.reset();
-        preview_request_width_ = 0;
+        preview_request_side_ = 0;
         SetPreviewBitmap(nullptr);
         if (preview_name_ != nullptr) {
             SetWindowTextW(preview_name_, Text(TextId::GuiPreviewNameNone));
@@ -2859,10 +2924,62 @@ private:
         return data;
     }
 
-    void StopPreviewWorker() {
-        ++preview_generation_;
+    void EnsurePreviewWorker() {
+        if (preview_worker_.joinable()) {
+            return;
+        }
+        preview_worker_ = std::jthread([this](const std::stop_token stop_token) {
+            while (!stop_token.stop_requested()) {
+                PreviewRequest request{};
+                {
+                    std::unique_lock lock(preview_request_mutex_);
+                    const bool ready = preview_request_condition_.wait(
+                        lock,
+                        stop_token,
+                        [this] { return pending_preview_request_.has_value(); });
+                    if (!ready || stop_token.stop_requested()) {
+                        return;
+                    }
+                    request = std::move(*pending_preview_request_);
+                    pending_preview_request_.reset();
+                }
+
+                std::unique_ptr<PreviewData> data = BuildPreviewData(
+                    request.file,
+                    request.generation,
+                    request.thumbnail_side);
+                if (stop_token.stop_requested() ||
+                    request.generation != preview_generation_.load(std::memory_order_acquire)) {
+                    if (data->bitmap != nullptr) {
+                        DeleteObject(data->bitmap);
+                    }
+                    continue;
+                }
+                PreviewData* raw = data.release();
+                if (PostMessageW(hwnd_, kPreviewReadyMessage, 0, reinterpret_cast<LPARAM>(raw)) == FALSE) {
+                    if (raw->bitmap != nullptr) {
+                        DeleteObject(raw->bitmap);
+                    }
+                    delete raw;
+                }
+            }
+        });
+    }
+
+    void CancelPendingPreviewRequests() {
+        preview_generation_.fetch_add(1U, std::memory_order_acq_rel);
+        {
+            std::scoped_lock lock(preview_request_mutex_);
+            pending_preview_request_.reset();
+        }
+        preview_request_condition_.notify_all();
+    }
+
+    void ShutdownPreviewWorker() {
+        CancelPendingPreviewRequests();
         if (preview_worker_.joinable()) {
             preview_worker_.request_stop();
+            preview_request_condition_.notify_all();
             preview_worker_.join();
         }
     }
@@ -2887,7 +3004,7 @@ private:
         if (!data) {
             return;
         }
-        if (data->generation != preview_generation_) {
+        if (data->generation != preview_generation_.load(std::memory_order_acquire)) {
             if (data->bitmap != nullptr) {
                 DeleteObject(data->bitmap);
             }
@@ -2904,50 +3021,51 @@ private:
     }
 
     void UpdatePreviewFromSelection() {
-        if (preview_pane_ == nullptr || !preview_visible_) {
-            StopPreviewWorker();
+        if (preview_pane_ == nullptr || !preview_visible_ ||
+            IsWindowVisible(preview_pane_) == FALSE) {
+            CancelPendingPreviewRequests();
             preview_selection_key_.reset();
-            preview_request_width_ = 0;
+            preview_request_side_ = 0;
             return;
         }
         const int selected = ListView_GetNextItem(results_, -1, LVNI_SELECTED);
         if (selected < 0 || static_cast<std::size_t>(selected) >= result_display_rows_.size()) {
-            StopPreviewWorker();
             ClearPreview();
             return;
         }
         const ResultDisplayRow& row = result_display_rows_[static_cast<std::size_t>(selected)];
         if (row.group_index >= result_groups_.size() || !result_groups_[row.group_index] ||
             result_groups_[row.group_index]->files.empty()) {
-            StopPreviewWorker();
             ClearPreview();
             return;
         }
         const DuplicateGroup& group = *result_groups_[row.group_index];
         const std::size_t file_index = row.kind == ResultRowKind::File ? row.file_index : 0U;
         if (file_index >= group.files.size()) {
-            StopPreviewWorker();
             ClearPreview();
             return;
         }
         const FileMetadata file = group.files[file_index];
-        const UINT dpi = GetDpiForWindow(hwnd_);
-        const int thumbnail_side = preview_thumbnail_request_width_ > 0
-            ? preview_thumbnail_request_width_
-            : ScaleForDpi(300, dpi);
+        const int thumbnail_side = preview_thumbnail_request_side_;
+        if (thumbnail_side <= 0) {
+            CancelPendingPreviewRequests();
+            preview_selection_key_.reset();
+            preview_request_side_ = 0;
+            return;
+        }
         const PreviewSelectionKey selection_key{group.id, file.path};
         if (preview_selection_key_.has_value() && preview_selection_key_.value() == selection_key &&
-            preview_request_width_ == thumbnail_side) {
+            preview_request_side_ == thumbnail_side) {
             // Result rows are virtual and are rebuilt as groups arrive. Keep
             // the existing preview when the selected file is still the same;
             // otherwise a fast scan would restart thumbnail extraction for
             // every newly published group.
             return;
         }
-        StopPreviewWorker();
-        const std::uint64_t generation = preview_generation_;
+        CancelPendingPreviewRequests();
+        const std::uint64_t generation = preview_generation_.load(std::memory_order_acquire);
         preview_selection_key_ = selection_key;
-        preview_request_width_ = thumbnail_side;
+        preview_request_side_ = thumbnail_side;
         SetPreviewBitmap(nullptr);
         SetWindowTextW(preview_name_, Text(TextId::GuiPreviewNameLoading));
         SetWindowTextW(preview_type_, Text(TextId::GuiPreviewTypePrefix));
@@ -2955,26 +3073,12 @@ private:
         SetWindowTextW(preview_location_, Text(TextId::GuiPreviewLocationPrefix));
         SetWindowTextW(preview_created_, Text(TextId::GuiPreviewCreatedPrefix));
         SetWindowTextW(preview_modified_, Text(TextId::GuiPreviewModifiedPrefix));
-        preview_worker_ = std::jthread([this, file, generation, thumbnail_side](const std::stop_token stop_token) {
-            if (stop_token.stop_requested()) {
-                return;
-            }
-            std::unique_ptr<PreviewData> data =
-                BuildPreviewData(file, generation, thumbnail_side);
-            if (stop_token.stop_requested()) {
-                if (data->bitmap != nullptr) {
-                    DeleteObject(data->bitmap);
-                }
-                return;
-            }
-            PreviewData* raw = data.release();
-            if (PostMessageW(hwnd_, kPreviewReadyMessage, 0, reinterpret_cast<LPARAM>(raw)) == FALSE) {
-                if (raw->bitmap != nullptr) {
-                    DeleteObject(raw->bitmap);
-                }
-                delete raw;
-            }
-        });
+        EnsurePreviewWorker();
+        {
+            std::scoped_lock lock(preview_request_mutex_);
+            pending_preview_request_ = PreviewRequest{file, generation, thumbnail_side};
+        }
+        preview_request_condition_.notify_one();
     }
 
     void ShowResultFileContextMenu(const std::filesystem::path& path, const POINT client_point) {
@@ -3107,7 +3211,6 @@ private:
                     UpdatePreviewFromSelection();
                 }
             }
-            UpdateCleanupCommand();
             return 0;
         }
         if (notification->code == NM_CUSTOMDRAW) {
@@ -3435,7 +3538,7 @@ private:
             }
         }
         ApplyResultCheckStates();
-        UpdateCleanupCommand();
+        RefreshSelectionUi();
     }
 
     [[nodiscard]] bool IsResultRowChecked(const std::size_t row_index) const {
@@ -3580,7 +3683,6 @@ private:
             if (checked_count + 1U >= group_checked.size()) {
                 SetStatus(Text(TextId::GuiSelectionConstraint));
                 ApplyResultCheckStates();
-                UpdateCleanupCommand();
                 return;
             }
             group_checked[row.file_index] = true;
@@ -3588,7 +3690,7 @@ private:
             group_checked[row.file_index] = false;
         }
         ApplyResultCheckStates();
-        UpdateCleanupCommand();
+        RefreshSelectionUi();
     }
 
     void ToggleResultRowChecked(const std::size_t row_index) {
@@ -3617,13 +3719,21 @@ private:
             });
     }
 
-    void UpdateCleanupCommand() const {
+    void RefreshSelectionUi() {
+        UpdateCleanupCommand();
         UpdateStatusBar();
+    }
+
+    void UpdateCleanupCommand() {
         HMENU menu = GetMenu(hwnd_);
         if (menu == nullptr) {
             return;
         }
         const bool enabled = !cleanup_active_ && HasCheckedResultFiles();
+        if (cleanup_command_enabled_.has_value() && *cleanup_command_enabled_ == enabled) {
+            return;
+        }
+        cleanup_command_enabled_ = enabled;
         EnableMenuItem(
             menu,
             kCommandCleanupCheckedFiles,
@@ -3681,7 +3791,6 @@ private:
         plans.pop_front();
         queued_cleanup_plans_ = std::move(plans);
         StartCleanup(std::move(first));
-        UpdateCleanupCommand();
     }
 
     void ShowCleanupHistory() {
@@ -4109,7 +4218,6 @@ private:
         if (custom_range) {
             UpdateCustomRangeSummary();
         }
-        LayoutControls();
     }
 
     void SetScopePathReadOnly(const bool read_only) const {
@@ -4287,13 +4395,12 @@ private:
         result_group_expanded_.clear();
         result_file_checked_.clear();
         result_display_rows_.clear();
-        UpdateCleanupCommand();
+        RefreshSelectionUi();
         diagnostic_errors_.clear();
         if (scan_diagnostics_ != nullptr) {
             scan_diagnostics_->ResetErrors();
         }
         ListView_SetItemCountEx(results_, 0, LVSICF_NOINVALIDATEALL | LVSICF_NOSCROLL);
-        StopPreviewWorker();
         ClearPreview();
         StopSessionAndDiscardPendingEvents();
         PreparePendingScanEvents();
@@ -4316,10 +4423,11 @@ private:
         if (!session_) {
             return;
         }
-        if (session_->state() == ScanState::Paused) {
+        const ScanState state = session_->state();
+        if (state == ScanState::Paused) {
             session_->Resume();
             SetStatus(Text(TextId::GuiResuming));
-        } else if (session_->state() == ScanState::Discovering || session_->state() == ScanState::Scanning) {
+        } else if (state == ScanState::Discovering || state == ScanState::Scanning) {
             session_->RequestPause();
             SetStatus(Text(TextId::GuiPausePending));
         }
@@ -4419,14 +4527,11 @@ private:
         if (event.kind == ScanEventKind::FileError || event.kind == ScanEventKind::Failed) {
             AppendDiagnosticError(event.file_path, event.message);
         }
-        UpdateMetrics(event.statistics);
         if (event.duplicate_group) {
             result_groups_.push_back(event.duplicate_group);
             result_group_expanded_.push_back(false);
             result_file_checked_.push_back(std::vector<bool>(event.duplicate_group->files.size(), false));
             RebuildResultDisplayRows();
-            UpdateCleanupCommand();
-            UpdateMetrics(displayed_statistics_);
         }
 
         // Keep the left status pane stable while a scan is active.  Per-file
@@ -4436,30 +4541,31 @@ private:
         switch (event.state) {
         case ScanState::Discovering:
         case ScanState::Scanning:
-            SetStatus(Text(TextId::GuiScanning));
+            StoreStatusText(Text(TextId::GuiScanning));
             break;
         case ScanState::Paused:
-            SetStatus(Text(TextId::GuiPaused));
+            StoreStatusText(Text(TextId::GuiPaused));
             break;
         case ScanState::Cancelling:
-            SetStatus(Text(TextId::GuiStopping));
+            StoreStatusText(Text(TextId::GuiStopping));
             break;
         case ScanState::Completed:
-            SetStatus(Text(TextId::GuiScanCompleted));
+            StoreStatusText(Text(TextId::GuiScanCompleted));
             break;
         case ScanState::Cancelled:
-            SetStatus(Text(TextId::GuiScanStopped));
+            StoreStatusText(Text(TextId::GuiScanStopped));
             break;
         case ScanState::Failed:
-            SetStatus(event.message.empty() ? Text(TextId::GuiScanFailed) : event.message);
+            StoreStatusText(event.message.empty() ? Text(TextId::GuiScanFailed) : event.message);
             break;
         case ScanState::Created:
             if (!event.message.empty()) {
-                SetStatus(event.message);
+                StoreStatusText(event.message);
             }
             break;
         }
         SetControlsForState(event.state);
+        UpdateMetrics(event.statistics);
     }
 
     void UpdateMetrics(const ScanStatistics& statistics) {
@@ -4471,16 +4577,32 @@ private:
     }
 
     void SetControlsForState(const ScanState state) {
-        if (controls_state_initialized_ && displayed_control_state_ == state) {
+        const ScanControlState control_state = [state] {
+            switch (state) {
+            case ScanState::Discovering:
+            case ScanState::Scanning:
+                return ScanControlState::Active;
+            case ScanState::Paused:
+                return ScanControlState::Paused;
+            case ScanState::Cancelling:
+                return ScanControlState::Cancelling;
+            case ScanState::Created:
+            case ScanState::Completed:
+            case ScanState::Cancelled:
+            case ScanState::Failed:
+                return ScanControlState::Idle;
+            }
+            return ScanControlState::Idle;
+        }();
+        if (displayed_control_state_ == control_state) {
             return;
         }
-        displayed_control_state_ = state;
-        controls_state_initialized_ = true;
-        const bool active = state == ScanState::Discovering || state == ScanState::Scanning ||
-                            state == ScanState::Paused || state == ScanState::Cancelling;
-        const bool can_pause = state == ScanState::Discovering || state == ScanState::Scanning ||
-                               state == ScanState::Paused;
-        const bool is_paused = state == ScanState::Paused;
+        displayed_control_state_ = control_state;
+        const bool active = control_state != ScanControlState::Idle;
+        const bool can_pause = control_state == ScanControlState::Active ||
+                               control_state == ScanControlState::Paused;
+        const bool can_stop = can_pause;
+        const bool is_paused = control_state == ScanControlState::Paused;
         EnableWindow(scope_combo_, active ? FALSE : TRUE);
         EnableWindow(minimum_size_combo_, active ? FALSE : TRUE);
         EnableWindow(scan_order_combo_, active ? FALSE : TRUE);
@@ -4497,15 +4619,24 @@ private:
                 is_paused ? Text(TextId::GuiMenuResume) : Text(TextId::GuiMenuPause));
             EnableMenuItem(menu, kCommandScanStart, MF_BYCOMMAND | (active ? MF_GRAYED : MF_ENABLED));
             EnableMenuItem(menu, kCommandScanPause, MF_BYCOMMAND | (can_pause ? MF_ENABLED : MF_GRAYED));
-            EnableMenuItem(menu, kCommandScanStop, MF_BYCOMMAND | (active ? MF_ENABLED : MF_GRAYED));
+            EnableMenuItem(menu, kCommandScanStop, MF_BYCOMMAND | (can_stop ? MF_ENABLED : MF_GRAYED));
             DrawMenuBar(hwnd_);
         }
         UpdateCleanupCommand();
     }
 
-    void SetStatus(std::wstring text) {
+    bool StoreStatusText(std::wstring text) {
+        if (status_text_ == text) {
+            return false;
+        }
         status_text_ = std::move(text);
-        UpdateStatusBar();
+        return true;
+    }
+
+    void SetStatus(std::wstring text) {
+        if (StoreStatusText(std::move(text))) {
+            UpdateStatusBar();
+        }
     }
 
     [[nodiscard]] std::wstring CompactStatusText() const {
@@ -4763,11 +4894,15 @@ private:
     HWND preview_modified_{};
     HBITMAP preview_bitmap_{};
     std::jthread preview_worker_{};
-    std::uint64_t preview_generation_{};
+    std::atomic_uint64_t preview_generation_{};
+    std::mutex preview_request_mutex_{};
+    std::condition_variable_any preview_request_condition_{};
+    std::optional<PreviewRequest> pending_preview_request_{};
     std::optional<PreviewSelectionKey> preview_selection_key_{};
-    int preview_request_width_{};
+    int preview_request_side_{};
     bool preview_visible_{true};
-    int preview_thumbnail_request_width_{};
+    int preview_thumbnail_request_side_{};
+    int applied_row_height_{};
     HIMAGELIST result_state_images_{};
     HWND status_{};
     bool preview_status_pressed_{};
@@ -4796,12 +4931,12 @@ private:
     bool accept_cleanup_events_{};
     bool cleanup_event_drain_scheduled_{};
     bool cleanup_active_{};
+    std::optional<bool> cleanup_command_enabled_{};
     std::jthread cleanup_worker_{};
     std::deque<CleanupPlan> queued_cleanup_plans_{};
     std::vector<CleanupHistoryEntry> cleanup_history_entries_{};
     std::wstring cleanup_history_summary_{Text(TextId::GuiCleanupHistoryInitial)};
-    ScanState displayed_control_state_{ScanState::Created};
-    bool controls_state_initialized_{};
+    std::optional<ScanControlState> displayed_control_state_{};
     std::unique_ptr<ScanSession> session_{};
     std::vector<std::shared_ptr<const DuplicateGroup>> result_groups_{};
     std::vector<bool> result_group_expanded_{};

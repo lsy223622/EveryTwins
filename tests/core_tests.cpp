@@ -277,6 +277,35 @@ bool ContainsKind(
     return false;
 }
 
+std::size_t CountState(
+    const std::vector<everytwins::ScanEvent>& events,
+    const everytwins::ScanState expected) {
+    return static_cast<std::size_t>(std::count_if(
+        events.begin(),
+        events.end(),
+        [expected](const everytwins::ScanEvent& event) { return event.state == expected; }));
+}
+
+std::size_t CountKind(
+    const std::vector<everytwins::ScanEvent>& events,
+    const everytwins::ScanEventKind expected) {
+    return static_cast<std::size_t>(std::count_if(
+        events.begin(),
+        events.end(),
+        [expected](const everytwins::ScanEvent& event) { return event.kind == expected; }));
+}
+
+std::size_t CountStateChanges(
+    const std::vector<everytwins::ScanEvent>& events,
+    const everytwins::ScanState expected) {
+    return static_cast<std::size_t>(std::count_if(
+        events.begin(),
+        events.end(),
+        [expected](const everytwins::ScanEvent& event) {
+            return event.kind == everytwins::ScanEventKind::StateChanged && event.state == expected;
+        }));
+}
+
 std::shared_ptr<const everytwins::DuplicateGroup> FirstDuplicateGroup(
     const std::vector<everytwins::ScanEvent>& events) {
     for (const everytwins::ScanEvent& event : events) {
@@ -1075,6 +1104,7 @@ void TestScanSessionFixtureLifecycleAndTemporaryCleanup() {
                 return EmitFixtureCandidates(candidates, on_candidate, stop_token, statistics);
             });
         Require(session.Start(), "fixture session did not start");
+        Require(!session.Start(), "fixture session accepted a duplicate start");
         events.WaitForState(everytwins::ScanState::Completed, "fixture session did not complete");
 
         const everytwins::ScanStatistics statistics = session.statistics();
@@ -1083,6 +1113,11 @@ void TestScanSessionFixtureLifecycleAndTemporaryCleanup() {
         Require(statistics.metadata_candidate_groups == 1U, "fixture session did not emit the metadata candidate group");
         Require(statistics.metadata_candidate_files == 3U, "fixture session emitted the wrong metadata candidate files");
         Require(session.state() == everytwins::ScanState::Completed, "fixture session finished in the wrong state");
+        session.RequestPause();
+        session.Resume();
+        session.RequestStop();
+        Require(session.state() == everytwins::ScanState::Completed,
+                "terminal fixture session accepted a later control transition");
     }
 
     const std::vector<everytwins::ScanEvent> observed = events.Snapshot();
@@ -1091,6 +1126,10 @@ void TestScanSessionFixtureLifecycleAndTemporaryCleanup() {
     Require(ContainsKind(observed, everytwins::ScanEventKind::Progress), "fixture session did not publish progress");
     Require(ContainsKind(observed, everytwins::ScanEventKind::DuplicateConfirmed), "fixture session did not publish a group");
     Require(ContainsKind(observed, everytwins::ScanEventKind::Completed), "fixture session did not publish completion");
+    Require(CountState(observed, everytwins::ScanState::Completed) == 1U,
+            "fixture session published duplicate completed-state events");
+    Require(CountKind(observed, everytwins::ScanEventKind::Completed) == 1U,
+            "fixture session published duplicate completion events");
 
     bool observed_metadata_group{};
     for (const everytwins::ScanEvent& event : observed) {
@@ -1134,6 +1173,10 @@ void TestScanSessionFixtureFailure() {
     const std::vector<everytwins::ScanEvent> observed = events.Snapshot();
     Require(session.state() == everytwins::ScanState::Failed, "failing fixture session has the wrong state");
     Require(ContainsKind(observed, everytwins::ScanEventKind::Failed), "failing fixture session did not publish failure");
+    Require(CountState(observed, everytwins::ScanState::Failed) == 1U,
+            "failing fixture session published duplicate failed-state events");
+    Require(CountKind(observed, everytwins::ScanEventKind::Failed) == 1U,
+            "failing fixture session published duplicate failure events");
     bool observed_message{};
     for (const everytwins::ScanEvent& event : observed) {
         if (event.kind == everytwins::ScanEventKind::Failed &&
@@ -1234,6 +1277,98 @@ void TestScanSessionFixturePauseAndResume() {
     Require(ContainsState(observed, everytwins::ScanState::Paused), "fixture pause event was missing");
     Require(ContainsState(observed, everytwins::ScanState::Completed), "fixture resume completion was missing");
     Require(ContainsKind(observed, everytwins::ScanEventKind::DuplicateConfirmed), "fixture resume did not process the pending group");
+    Require(CountStateChanges(observed, everytwins::ScanState::Scanning) == 1U,
+            "fixture resume published duplicate scanning-state events");
+}
+
+void TestScanSessionEventOrdering() {
+    TemporaryFixture fixture;
+    SessionEventCollector events;
+    std::mutex pause_sink_mutex;
+    std::condition_variable pause_sink_condition;
+    bool pause_sink_entered{};
+    bool release_pause_sink{};
+    std::atomic_bool pause_requested{};
+    std::atomic_bool sink_active{};
+    std::atomic_bool callbacks_overlapped{};
+    std::atomic_bool pause_sink_timed_out{};
+
+    everytwins::ScanOptions options{};
+    options.query.minimum_size_bytes = 0U;
+    options.verification_mode = everytwins::VerificationMode::MetadataOnly;
+    options.temporary_storage_base_directory = fixture.root();
+
+    everytwins::ScanSession* session_address = nullptr;
+    everytwins::ScanSession session(
+        options,
+        [&](const everytwins::ScanEvent& event) {
+            if (sink_active.exchange(true, std::memory_order_acq_rel)) {
+                callbacks_overlapped.store(true, std::memory_order_release);
+            }
+            if (event.state == everytwins::ScanState::Discovering &&
+                !pause_requested.exchange(true, std::memory_order_acq_rel)) {
+                session_address->RequestPause();
+            }
+            if (event.state == everytwins::ScanState::Paused) {
+                std::unique_lock lock(pause_sink_mutex);
+                pause_sink_entered = true;
+                pause_sink_condition.notify_all();
+                if (!pause_sink_condition.wait_for(
+                        lock,
+                        std::chrono::seconds(5),
+                        [&] { return release_pause_sink; })) {
+                    pause_sink_timed_out.store(true, std::memory_order_release);
+                }
+            }
+            events.Record(event);
+            sink_active.store(false, std::memory_order_release);
+        },
+        [](
+            const everytwins::QueryOptions&,
+            const everytwins::CandidateCallback&,
+            const std::stop_token,
+            everytwins::QueryStatistics&,
+            everytwins::EverythingError&) {
+            return true;
+        });
+    session_address = &session;
+    Require(session.Start(), "ordered-event fixture session did not start");
+
+    {
+        std::unique_lock lock(pause_sink_mutex);
+        const bool entered = pause_sink_condition.wait_for(
+            lock,
+            std::chrono::seconds(5),
+            [&] { return pause_sink_entered; });
+        Require(entered, "ordered-event fixture did not enter the paused callback");
+    }
+    session.RequestStop();
+    {
+        std::scoped_lock lock(pause_sink_mutex);
+        release_pause_sink = true;
+    }
+    pause_sink_condition.notify_all();
+
+    events.WaitForState(
+        everytwins::ScanState::Cancelled,
+        "ordered-event fixture session did not enter cancelled state");
+    const std::vector<everytwins::ScanEvent> observed = events.Snapshot();
+    const auto first_state = [&observed](const everytwins::ScanState state) {
+        const auto found = std::find_if(
+            observed.begin(),
+            observed.end(),
+            [state](const everytwins::ScanEvent& event) { return event.state == state; });
+        return static_cast<std::size_t>(found - observed.begin());
+    };
+    const std::size_t paused_index = first_state(everytwins::ScanState::Paused);
+    const std::size_t cancelling_index = first_state(everytwins::ScanState::Cancelling);
+    const std::size_t cancelled_index = first_state(everytwins::ScanState::Cancelled);
+    Require(paused_index < cancelling_index && cancelling_index < cancelled_index,
+            "scan session delivered state callbacks out of transition order");
+    Require(!callbacks_overlapped.load(std::memory_order_acquire),
+            "scan session invoked the event sink concurrently");
+    Require(!pause_sink_timed_out.load(std::memory_order_acquire),
+            "ordered-event fixture timed out while holding the paused callback");
 }
 
 void TestScanSessionFixtureCancellation() {
@@ -1292,6 +1427,10 @@ void TestScanSessionFixtureCancellation() {
     Require(session.state() == everytwins::ScanState::Cancelled, "fixture cancellation state was not retained");
     Require(ContainsState(observed, everytwins::ScanState::Cancelling), "fixture cancellation did not publish cancelling");
     Require(ContainsKind(observed, everytwins::ScanEventKind::Completed), "fixture cancellation did not publish terminal completion");
+    Require(CountState(observed, everytwins::ScanState::Cancelled) == 1U,
+            "fixture cancellation published duplicate cancelled-state events");
+    Require(CountKind(observed, everytwins::ScanEventKind::Completed) == 1U,
+            "fixture cancellation published duplicate terminal events");
     Require(!ContainsKind(observed, everytwins::ScanEventKind::DuplicateConfirmed), "fixture cancellation emitted a pending group");
 }
 
@@ -1450,7 +1589,7 @@ int main() {
         const char* name;
         void (*run)();
     };
-    constexpr std::array<TestCase, 24U> tests = {{
+    constexpr std::array<TestCase, 25U> tests = {{
         {"descending grouping", &TestDescendingGrouping},
         {"ascending grouping", &TestAscendingGrouping},
         {"input order violation", &TestInputOrderViolation},
@@ -1472,6 +1611,7 @@ int main() {
         {"scan session fixture failure", &TestScanSessionFixtureFailure},
         {"scan session file errors retain candidate paths", &TestScanSessionFileErrorIncludesCandidatePath},
         {"scan session fixture pause and resume", &TestScanSessionFixturePauseAndResume},
+        {"scan session event ordering", &TestScanSessionEventOrdering},
         {"scan session fixture cancellation", &TestScanSessionFixtureCancellation},
         {"scan session small-file verification modes", &TestScanSessionFixtureSmallFileVerificationModes},
         {"scan session large-file verification pipelines", &TestScanSessionFixtureLargeFileVerificationPipelines},
