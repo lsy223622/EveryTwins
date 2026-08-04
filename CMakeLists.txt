@@ -1,6 +1,6 @@
 cmake_minimum_required(VERSION 3.21)
 
-project(EveryTwins LANGUAGES C CXX)
+project(EveryTwins VERSION 0.1.0 LANGUAGES C CXX)
 
 include(CTest)
 
@@ -67,6 +67,7 @@ endif()
 
 add_library(everytwins_core STATIC
     src/core/byte_comparator.cpp
+    src/core/cleanup_batch.cpp
     src/core/file_identity.cpp
     src/core/everything_client.cpp
     src/core/candidate_scope.cpp
@@ -139,3 +140,34 @@ if(BUILD_TESTING)
 
     add_test(NAME everytwins_core_tests COMMAND everytwins_core_tests)
 endif()
+
+# v0.1 is distributed as a portable ZIP. The package contains only the two
+# user-facing executables and the documents/licenses needed to run and audit
+# them; Everything 1.5 remains an explicit external prerequisite.
+install(TARGETS everytwins_cli everytwins_gui
+    RUNTIME DESTINATION .)
+install(FILES
+    LICENSE
+    README.md
+    TESTING.md
+    THIRD_PARTY_NOTICES.md
+    DESTINATION .)
+install(FILES
+    third_party/blake3/LICENSE_A2
+    third_party/blake3/LICENSE_A2LLVM
+    third_party/blake3/LICENSE_CC0
+    DESTINATION licenses/blake3)
+install(FILES
+    third_party/everything-sdk3/Changes.txt
+    DESTINATION licenses/everything-sdk3)
+
+set(CPACK_GENERATOR "ZIP")
+set(CPACK_PACKAGE_NAME "EveryTwins")
+set(CPACK_PACKAGE_VERSION "${PROJECT_VERSION}")
+set(CPACK_PACKAGE_FILE_NAME "EveryTwins-${PROJECT_VERSION}-win-x64")
+set(CPACK_PACKAGE_DIRECTORY "${CMAKE_BINARY_DIR}")
+set(CPACK_PACKAGE_DESCRIPTION_SUMMARY "Windows-native duplicate-file finder")
+set(CPACK_PACKAGE_VENDOR "EveryTwins contributors")
+set(CPACK_INCLUDE_TOPLEVEL_DIRECTORY ON)
+set(CPACK_RESOURCE_FILE_LICENSE "${CMAKE_CURRENT_SOURCE_DIR}/LICENSE")
+include(CPack)

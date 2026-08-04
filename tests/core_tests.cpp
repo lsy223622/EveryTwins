@@ -1,5 +1,6 @@
 #include "everytwins/candidate_scope.h"
 #include "everytwins/byte_comparator.h"
+#include "everytwins/cleanup_batch.h"
 #include "everytwins/everything_client.h"
 #include "everytwins/full_hasher.h"
 #include "everytwins/physical_space.h"
@@ -11,6 +12,7 @@
 
 #include <windows.h>
 
+#include <algorithm>
 #include <array>
 #include <atomic>
 #include <chrono>
@@ -1073,6 +1075,184 @@ void TestPhysicalSpaceHardLinkAccounting() {
     Require(transition.after.reclaimable_bytes == 0U, "physical transition after estimate kept a removed last link");
 }
 
+void TestCleanupSelectionAndBatchSeam() {
+    auto group = std::make_shared<everytwins::DuplicateGroup>();
+    group->id = 401U;
+    group->file_size = 4096U;
+    group->verification = everytwins::DuplicateVerification::SameSizeCandidate;
+    group->files = {
+        MakeCandidate(4096U, L"C:\\fixture\\z.bin", 0U),
+        MakeCandidate(4096U, L"C:\\fixture\\a.bin", 1U),
+        MakeCandidate(4096U, L"C:\\fixture\\m.bin", 2U),
+    };
+
+    std::vector<bool> checked(group->files.size(), false);
+    Require(
+        everytwins::ApplyCleanupGroupSelection(*group, true, checked),
+        "cleanup group selection rejected a valid vector");
+    Require(checked[0] && !checked[1] && checked[2],
+            "group selection did not retain the lexicographically first path");
+    Require(
+        !everytwins::TrySetCleanupFileSelection(*group, checked, 1U, true),
+        "cleanup selection allowed removing the final retained path");
+    Require(
+        everytwins::TrySetCleanupFileSelection(*group, checked, 0U, false),
+        "cleanup selection could not clear a selected file");
+    Require(!checked[0] && !checked[1] && checked[2],
+            "individual cleanup selection changed the wrong path");
+
+    auto second_group = std::make_shared<everytwins::DuplicateGroup>();
+    second_group->id = 402U;
+    second_group->file_size = 8192U;
+    second_group->verification = everytwins::DuplicateVerification::SameSizeCandidate;
+    second_group->files = {
+        MakeCandidate(8192U, L"C:\\fixture\\second-a.bin", 3U),
+        MakeCandidate(8192U, L"C:\\fixture\\second-b.bin", 4U),
+    };
+    std::vector<bool> second_checked(second_group->files.size(), false);
+    Require(
+        everytwins::ApplyCleanupGroupSelection(*second_group, true, second_checked),
+        "second cleanup group selection failed");
+
+    const std::vector<std::shared_ptr<const everytwins::DuplicateGroup>> groups = {
+        group,
+        second_group};
+    const std::vector<std::vector<bool>> all_checked = {checked, second_checked};
+    const std::vector<everytwins::CleanupSelectionPlan> plans =
+        everytwins::BuildCleanupSelectionPlans(groups, all_checked);
+    Require(plans.size() == 2U, "cleanup plan builder dropped a selected group");
+    Require(plans[0].retained_index == 0U, "cleanup plan retained the wrong first unchecked path");
+    Require(plans[0].target_indices.size() == 1U && plans[0].target_indices[0] == 2U,
+            "cleanup plan collected the wrong first-group target set");
+    Require(plans[1].retained_index == 0U && plans[1].target_indices.size() == 1U &&
+                plans[1].target_indices[0] == 1U,
+            "cleanup plan collected the wrong second-group target set");
+    Require(
+        everytwins::BuildCleanupSelectionPlans(groups, {checked}).empty(),
+        "cleanup plan builder accepted mismatched result and selection vectors");
+
+    std::vector<std::shared_ptr<const everytwins::DuplicateGroup>> displayed_groups = {group};
+    std::vector<bool> expanded = {true};
+    std::vector<std::vector<bool>> displayed_checked = {{false, false, true}};
+    Require(
+        !everytwins::RemoveRecycledPathFromResults(
+            displayed_groups,
+            expanded,
+            displayed_checked,
+            group->id,
+            L"C:\\fixture\\missing.bin"),
+        "result model removed a path that was not present");
+    Require(
+        everytwins::RemoveRecycledPathFromResults(
+            displayed_groups,
+            expanded,
+            displayed_checked,
+            group->id,
+            group->files[2U].path),
+        "result model did not remove a successfully recycled path");
+    Require(displayed_groups.size() == 1U && displayed_groups[0]->files.size() == 2U &&
+                displayed_checked[0].size() == 2U && expanded[0],
+            "result model lost the remaining group after a successful recycle");
+
+    std::vector<everytwins::CleanupBatchWorkItem> work_items;
+    for (const std::size_t target_index : {0U, 2U}) {
+        everytwins::CleanupBatchWorkItem work{};
+        work.group_id = group->id;
+        work.path = group->files[target_index].path;
+        work.logical_size = group->files[target_index].size;
+        work.group = group;
+        work.target_index = target_index;
+        work.item.file = group->files[target_index];
+        work_items.push_back(std::move(work));
+    }
+
+    std::vector<everytwins::CleanupBatchEvent> observed;
+    std::vector<everytwins::RecycleBinAuditContext> contexts;
+    std::vector<std::shared_ptr<const everytwins::DuplicateGroup>> batch_groups = {group};
+    std::vector<bool> batch_expanded = {true};
+    std::vector<std::vector<bool>> batch_checked = {{true, false, true}};
+    everytwins::RunCleanupBatch(
+        work_items,
+        L"fixture-cleanup-session",
+        123U,
+        [&contexts](
+            const everytwins::CleanupBatchWorkItem& work,
+            const everytwins::RecycleBinAuditContext& context,
+            const std::stop_token) {
+            contexts.push_back(context);
+            everytwins::RecycleBinCleanupResult result{};
+            if (work.target_index == 0U) {
+                result.status = everytwins::RecycleBinCleanupStatus::Recycled;
+                result.moved_to_recycle_bin = true;
+            } else {
+                result.status = everytwins::RecycleBinCleanupStatus::ShellFailure;
+                result.message = L"fixture failure";
+            }
+            return result;
+        },
+        [&observed, &batch_groups, &batch_expanded, &batch_checked](
+            everytwins::CleanupBatchEvent event) {
+            if (!event.completed) {
+                if (event.result.Recycled()) {
+                    Require(
+                        everytwins::RemoveRecycledPathFromResults(
+                            batch_groups,
+                            batch_expanded,
+                            batch_checked,
+                            event.group_id,
+                            event.path),
+                        "successful cleanup event did not update the result model");
+                }
+            }
+            observed.push_back(std::move(event));
+        });
+    Require(observed.size() == 3U, "cleanup batch did not publish item and terminal events");
+    Require(observed[0].result.Recycled(), "cleanup batch did not preserve the success event");
+    Require(!observed[1].completed &&
+                observed[1].result.status == everytwins::RecycleBinCleanupStatus::ShellFailure,
+            "cleanup batch did not preserve the failure event");
+    Require(observed[2].completed && observed[2].completed_count == 2U &&
+                observed[2].total_count == 2U,
+            "cleanup batch published the wrong terminal counts");
+    Require(contexts.size() == 2U && contexts[0].session_id == L"fixture-cleanup-session" &&
+                contexts[0].selected_estimated_reclaim_before_bytes == 123U &&
+                contexts[1].selected_estimated_reclaim_before_bytes == 123U,
+            "cleanup batch did not pass stable audit context estimates");
+    Require(batch_groups.size() == 1U && batch_groups[0]->files.size() == 2U &&
+                batch_groups[0]->files[0].path == group->files[1].path &&
+                batch_groups[0]->files[1].path == group->files[2].path,
+            "failed cleanup event incorrectly removed a result path");
+
+    std::stop_source cancellation;
+    std::size_t cancellation_calls{};
+    std::vector<everytwins::CleanupBatchEvent> cancellation_events;
+    everytwins::RunCleanupBatch(
+        std::vector<everytwins::CleanupBatchWorkItem>{work_items.begin(), work_items.end()},
+        L"fixture-cancel-session",
+        0U,
+        [&cancellation_calls](
+            const everytwins::CleanupBatchWorkItem&,
+            const everytwins::RecycleBinAuditContext&,
+            const std::stop_token) {
+            ++cancellation_calls;
+            everytwins::RecycleBinCleanupResult result{};
+            result.status = everytwins::RecycleBinCleanupStatus::Recycled;
+            result.moved_to_recycle_bin = true;
+            return result;
+        },
+        [&cancellation, &cancellation_events](everytwins::CleanupBatchEvent event) {
+            if (!event.completed && event.completed_count == 1U) {
+                cancellation.request_stop();
+            }
+            cancellation_events.push_back(std::move(event));
+        },
+        cancellation.get_token());
+    Require(cancellation_calls == 1U, "cleanup batch ignored a cancellation after an item");
+    Require(cancellation_events.size() == 2U && cancellation_events.back().completed &&
+                cancellation_events.back().completed_count == 1U,
+            "cleanup batch did not publish cancellation completion");
+}
+
 void TestScanSessionFixtureLifecycleAndTemporaryCleanup() {
     TemporaryFixture fixture;
     SessionEventCollector events;
@@ -1589,7 +1769,7 @@ int main() {
         const char* name;
         void (*run)();
     };
-    constexpr std::array<TestCase, 25U> tests = {{
+    constexpr std::array<TestCase, 26U> tests = {{
         {"descending grouping", &TestDescendingGrouping},
         {"ascending grouping", &TestAscendingGrouping},
         {"input order violation", &TestInputOrderViolation},
@@ -1607,6 +1787,7 @@ int main() {
         {"byte comparison and identity", &TestByteComparisonAndIdentity},
         {"recycle-bin preflight and audit", &TestRecycleBinPreflightAndAudit},
         {"physical space hard-link accounting", &TestPhysicalSpaceHardLinkAccounting},
+        {"cleanup selection and batch seam", &TestCleanupSelectionAndBatchSeam},
         {"scan session fixture lifecycle and cleanup", &TestScanSessionFixtureLifecycleAndTemporaryCleanup},
         {"scan session fixture failure", &TestScanSessionFixtureFailure},
         {"scan session file errors retain candidate paths", &TestScanSessionFileErrorIncludesCandidatePath},

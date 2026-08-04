@@ -1,6 +1,6 @@
 #include "main_window.h"
 
-#include "everytwins/recycle_bin_cleanup.h"
+#include "everytwins/cleanup_batch.h"
 #include "everytwins/physical_space.h"
 #include "everytwins/scan_session.h"
 #include "everytwins/localization.h"
@@ -305,34 +305,9 @@ struct ScanDiagnosticError final {
     std::wstring message{};
 };
 
-struct CleanupPlan final {
-    std::shared_ptr<const DuplicateGroup> group{};
-    std::size_t retained_index{};
-    std::vector<std::size_t> target_indices{};
-};
-
-struct CleanupWorkItem final {
-    std::uint64_t group_id{};
-    std::filesystem::path path{};
-    std::uint64_t logical_size{};
-    std::chrono::system_clock::time_point verified_at{};
-    std::shared_ptr<const DuplicateGroup> group{};
-    std::size_t target_index{};
-    RecycleBinCleanupItem item{};
-};
-
-struct CleanupEvent final {
-    std::uint64_t group_id{};
-    std::filesystem::path path{};
-    std::uint64_t logical_size{};
-    RecycleBinCleanupResult result{};
-    bool completed{};
-    std::size_t completed_count{};
-    std::size_t total_count{};
-    bool physical_estimate_complete{};
-    std::uint64_t selected_estimated_reclaim_before_bytes{};
-    std::uint64_t selected_estimated_reclaim_after_bytes{};
-};
+using CleanupPlan = CleanupSelectionPlan;
+using CleanupWorkItem = CleanupBatchWorkItem;
+using CleanupEvent = CleanupBatchEvent;
 
 struct CleanupHistoryEntry final {
     std::filesystem::path path{};
@@ -3482,15 +3457,6 @@ private:
         UpdatePreviewFromSelection();
     }
 
-    [[nodiscard]] std::size_t RetainedFileIndex(const std::size_t group_index) const {
-        const DuplicateGroup& group = *result_groups_[group_index];
-        return static_cast<std::size_t>(std::min_element(
-            group.files.begin(),
-            group.files.end(),
-            [](const FileMetadata& left, const FileMetadata& right) { return left.path.native() < right.path.native(); }) -
-            group.files.begin());
-    }
-
     [[nodiscard]] ResultCheckState ResultRowCheckState(const std::size_t row_index) const {
         if (row_index >= result_display_rows_.size()) {
             return ResultCheckState::Unchecked;
@@ -3531,10 +3497,11 @@ private:
             if (group_index >= result_file_checked_.size() || !result_groups_[group_index]) {
                 continue;
             }
-            std::vector<bool>& checked = result_file_checked_[group_index];
-            std::fill(checked.begin(), checked.end(), select);
-            if (select && !checked.empty()) {
-                checked[RetainedFileIndex(group_index)] = false;
+            if (!ApplyCleanupGroupSelection(
+                    *result_groups_[group_index],
+                    select,
+                    result_file_checked_[group_index])) {
+                continue;
             }
         }
         ApplyResultCheckStates();
@@ -3674,20 +3641,22 @@ private:
         const ResultDisplayRow& row = result_display_rows_[row_index];
         std::vector<bool>& group_checked = result_file_checked_[row.group_index];
         if (row.kind == ResultRowKind::Group) {
-            std::fill(group_checked.begin(), group_checked.end(), checked);
-            if (checked) {
-                group_checked[RetainedFileIndex(row.group_index)] = false;
+            if (!ApplyCleanupGroupSelection(
+                    *result_groups_[row.group_index],
+                    checked,
+                    group_checked)) {
+                return;
             }
-        } else if (checked) {
-            const std::size_t checked_count = static_cast<std::size_t>(std::count(group_checked.begin(), group_checked.end(), true));
-            if (checked_count + 1U >= group_checked.size()) {
+        } else if (!TrySetCleanupFileSelection(
+                       *result_groups_[row.group_index],
+                       group_checked,
+                       row.file_index,
+                       checked)) {
+            if (checked) {
                 SetStatus(Text(TextId::GuiSelectionConstraint));
                 ApplyResultCheckStates();
                 return;
             }
-            group_checked[row.file_index] = true;
-        } else {
-            group_checked[row.file_index] = false;
         }
         ApplyResultCheckStates();
         RefreshSelectionUi();
@@ -3746,28 +3715,13 @@ private:
             SetStatus(Text(TextId::GuiCleanupAlreadyRunningStatus));
             return;
         }
-        std::deque<CleanupPlan> plans;
+        const std::vector<CleanupPlan> selection_plans = BuildCleanupSelectionPlans(
+            result_groups_,
+            result_file_checked_);
+        std::deque<CleanupPlan> plans(selection_plans.begin(), selection_plans.end());
         std::size_t target_count{};
-        for (std::size_t group_index = 0U; group_index < result_groups_.size(); ++group_index) {
-            const std::vector<bool>& checked = result_file_checked_[group_index];
-            const std::size_t checked_count = static_cast<std::size_t>(std::count(checked.begin(), checked.end(), true));
-            if (checked_count == 0U) {
-                continue;
-            }
-            CleanupPlan plan{};
-            plan.group = result_groups_[group_index];
-            const auto retained_it = std::find(checked.begin(), checked.end(), false);
-            if (retained_it == checked.end()) {
-                continue;
-            }
-            plan.retained_index = static_cast<std::size_t>(retained_it - checked.begin());
-            for (std::size_t file_index = 0U; file_index < checked.size(); ++file_index) {
-                if (checked[file_index]) {
-                    plan.target_indices.push_back(file_index);
-                }
-            }
+        for (const CleanupPlan& plan : selection_plans) {
             target_count += plan.target_indices.size();
-            plans.push_back(std::move(plan));
         }
         if (plans.empty()) {
             MessageBoxW(
@@ -3906,75 +3860,33 @@ private:
              session_id = std::move(cleanup_session_id),
              selected_total](const std::stop_token stop_token) mutable {
                 const RecycleBinAuditPathResult audit_path = GetDefaultRecycleBinAuditLogPath();
-                std::size_t completed{};
-                std::uint64_t remaining = selected_total;
-                std::vector<std::size_t> pending_indices;
-                pending_indices.reserve(work_items.size());
-                for (const CleanupWorkItem& work : work_items) {
-                    pending_indices.push_back(work.target_index);
-                }
-                for (CleanupWorkItem& work : work_items) {
-                    const PhysicalSpaceTransition transition = work.group
-                        ? EstimateSelectedReclaimableTransition(*work.group, pending_indices, work.target_index)
-                        : PhysicalSpaceTransition{};
-                    const bool physical_estimate_complete =
-                        transition.before.complete && transition.after.complete;
-                    if (transition.before.complete) {
-                        remaining = transition.before.reclaimable_bytes;
-                    }
-                    const std::uint64_t estimated_before = remaining;
-                    const std::uint64_t estimated_after = transition.after.complete
-                        ? transition.after.reclaimable_bytes
-                        : estimated_before;
-                    RecycleBinCleanupResult result{};
-                    if (!audit_path.succeeded) {
-                        result.status = RecycleBinCleanupStatus::AuditFailure;
-                        result.shell_error = audit_path.error;
-                        result.message = audit_path.message.empty()
-                            ? Text(TextId::GuiCleanupAuditPrepareFailed)
-                            : audit_path.message;
-                    } else {
-                        RecycleBinAuditContext audit_context{};
-                        audit_context.session_id = session_id;
-                        audit_context.verified_at = work.verified_at;
-                        audit_context.selected_estimated_reclaim_before_bytes = estimated_before;
-                        audit_context.selected_estimated_reclaim_after_bytes = estimated_after;
-                        result = ExecuteRecycleBinCleanup(
+                RunCleanupBatch(
+                    std::move(work_items),
+                    std::move(session_id),
+                    selected_total,
+                    [audit_path](
+                        const CleanupBatchWorkItem& work,
+                        const RecycleBinAuditContext& audit_context,
+                        const std::stop_token item_stop_token) {
+                        if (!audit_path.succeeded) {
+                            RecycleBinCleanupResult result{};
+                            result.status = RecycleBinCleanupStatus::AuditFailure;
+                            result.shell_error = audit_path.error;
+                            result.message = audit_path.message.empty()
+                                ? Text(TextId::GuiCleanupAuditPrepareFailed)
+                                : audit_path.message;
+                            return result;
+                        }
+                        return ExecuteRecycleBinCleanup(
                             work.item,
                             audit_path.path,
                             audit_context,
-                            stop_token);
-                    }
-                    ++completed;
-                    CleanupEvent event{};
-                    event.group_id = work.group_id;
-                    event.path = work.path;
-                    event.logical_size = work.logical_size;
-                    event.result = std::move(result);
-                    event.completed_count = completed;
-                    event.total_count = work_items.size();
-                    event.physical_estimate_complete = physical_estimate_complete;
-                    event.selected_estimated_reclaim_before_bytes = estimated_before;
-                    event.selected_estimated_reclaim_after_bytes = estimated_after;
-                    const bool recycled = event.result.Recycled();
-                    QueueCleanupEvent(std::move(event));
-                    if (recycled) {
-                        const auto pending_it = std::find(
-                            pending_indices.begin(), pending_indices.end(), work.target_index);
-                        if (pending_it != pending_indices.end()) {
-                            pending_indices.erase(pending_it);
-                        }
-                        remaining = estimated_after;
-                    }
-                    if (stop_token.stop_requested()) {
-                        break;
-                    }
-                }
-                CleanupEvent completed_event{};
-                completed_event.completed = true;
-                completed_event.completed_count = completed;
-                completed_event.total_count = work_items.size();
-                QueueCleanupEvent(std::move(completed_event));
+                            item_stop_token);
+                    },
+                    [this](CleanupBatchEvent event) {
+                        QueueCleanupEvent(std::move(event));
+                    },
+                    stop_token);
             });
     }
 
@@ -4065,12 +3977,26 @@ private:
             return;
         }
         if (event.result.Recycled()) {
-            RemoveRecycledPathFromResults(event.group_id, event.path);
-            SetStatus(FormatText(
-                TextId::GuiCleanupItemMovedTemplate,
-                {std::to_wstring(event.completed_count),
-                 std::to_wstring(event.total_count),
-                 event.path.native()}));
+            const bool removed = everytwins::RemoveRecycledPathFromResults(
+                result_groups_,
+                result_group_expanded_,
+                result_file_checked_,
+                event.group_id,
+                event.path);
+            if (removed) {
+                SetStatus(FormatText(
+                    TextId::GuiCleanupItemMovedTemplate,
+                    {std::to_wstring(event.completed_count),
+                     std::to_wstring(event.total_count),
+                     event.path.native()}));
+            } else {
+                SetStatus(FormatText(
+                    TextId::GuiCleanupItemFailedTemplate,
+                    {std::to_wstring(event.completed_count),
+                     std::to_wstring(event.total_count),
+                     event.path.native(),
+                     Text(TextId::GuiCleanupItemIncomplete)}));
+            }
         } else {
             const std::wstring message = event.result.message.empty()
                 ? Text(TextId::GuiCleanupItemIncomplete)
@@ -4087,42 +4013,6 @@ private:
             TextId::GuiCleanupRunningUpdateTemplate,
             {std::to_wstring(event.completed_count), std::to_wstring(event.total_count)}));
         UpdateCleanupCommand();
-    }
-
-    void RemoveRecycledPathFromResults(
-        const std::uint64_t group_id,
-        const std::filesystem::path& path) {
-        for (std::size_t group_index = 0U; group_index < result_groups_.size(); ++group_index) {
-            const std::shared_ptr<const DuplicateGroup>& original = result_groups_[group_index];
-            if (!original || original->id != group_id) {
-                continue;
-            }
-            const auto file_it = std::find_if(
-                original->files.begin(),
-                original->files.end(),
-                [&path](const FileMetadata& file) { return file.path == path; });
-            if (file_it == original->files.end()) {
-                return;
-            }
-            const std::size_t file_index = static_cast<std::size_t>(file_it - original->files.begin());
-            auto replacement = std::make_shared<DuplicateGroup>(*original);
-            replacement->files.erase(replacement->files.begin() + static_cast<std::ptrdiff_t>(file_index));
-            if (replacement->verified_identities.size() == original->files.size()) {
-                replacement->verified_identities.erase(
-                    replacement->verified_identities.begin() + static_cast<std::ptrdiff_t>(file_index));
-            }
-            if (replacement->files.size() < 2U) {
-                result_groups_.erase(result_groups_.begin() + static_cast<std::ptrdiff_t>(group_index));
-                result_group_expanded_.erase(result_group_expanded_.begin() + static_cast<std::ptrdiff_t>(group_index));
-                result_file_checked_.erase(result_file_checked_.begin() + static_cast<std::ptrdiff_t>(group_index));
-            } else {
-                result_groups_[group_index] = std::move(replacement);
-                result_file_checked_[group_index].erase(
-                    result_file_checked_[group_index].begin() + static_cast<std::ptrdiff_t>(file_index));
-            }
-            RebuildResultDisplayRows();
-            return;
-        }
     }
 
     [[nodiscard]] ResultTotals DisplayedResultTotals() const {

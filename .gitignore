@@ -4,6 +4,7 @@
 # CMake and IDE build products.
 /build/
 /out/
+/_CPack_Packages/
 /.vs/
 /CMakeUserPresets.json
 /CMakeCache.txt

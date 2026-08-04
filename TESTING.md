@@ -60,7 +60,12 @@ file is rejected by deletion preflight, and verifies JSONL audit serialization.
 It separately proves that explicitly user-selected metadata and sampled
 candidates can pass only the ordinary-file preflight and that the former is serialized with
 `userConfirmedCandidate:true`; this is not a content-equality assertion. It
-does not call the Windows Shell recycle operation.
+does not call the Windows Shell recycle operation. The cleanup selection and
+batch seam also injects a deterministic executor to cover group/individual
+selection, the last-retained-path constraint, multi-item success/failure,
+cancellation completion, and removal from the result model only after a
+successful event. It still does not instantiate the Win32 window or call the
+Windows Shell recycle operation.
 
 ## Reusable GUI smoke interface
 
@@ -80,6 +85,27 @@ Because sample-hash mode reads small candidates and samples large candidates,
 the test root must contain only files the user has explicitly provided for
 testing. The script is intentionally separate from the core fixture suite so
 it can be rerun after UI changes without connecting to the test harness.
+
+## Release package check
+
+The portable package is generated from a Release configuration. After the
+Release build succeeds, generate and inspect the ZIP with:
+
+```powershell
+. .\scripts\Enter-BuildEnv.ps1
+Push-Location .\out\build\vs2022-x64
+cpack --config .\CPackConfig.cmake -C Release
+Pop-Location
+Get-ChildItem .\out\build\vs2022-x64\EveryTwins-0.1.0-win-x64.zip
+```
+
+The package check must confirm both executables, `LICENSE`,
+`THIRD_PARTY_NOTICES.md`, `README.md`, `TESTING.md`, and the copied BLAKE3
+license texts are present. It must also confirm that no Everything executable
+or SDK DLL is being redistributed. A clean-checkout Release build, CLI
+`--help`, GUI DPI/interaction smoke, and the separately authorized Shell
+integration test remain release-candidate acceptance steps; generating a ZIP
+alone does not claim those checks passed.
 
 ## Requires an explicit request
 

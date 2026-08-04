@@ -78,7 +78,9 @@ prototype that:
   operation explicitly uses `FOFX_RECYCLEONDELETE`; checked paths are processed
   group-by-group by a bounded background worker, listed in the status bar and
   native **清理记录…** window, and removed from the virtual list only after a
-  successful recycle. The window thread never performs hashing, byte
+  successful recycle. The selection rules, batch event loop, cancellation
+  completion, and success-only result-list removal are covered through an
+  injected fixture executor; the window thread never performs hashing, byte
   comparison, Shell work, or audit I/O. This repository has not exercised the
   Shell API against a Recycle Bin.
 
@@ -89,8 +91,9 @@ revalidation; metadata/sample selections receive only the ordinary-file identity
 check described above, without an automatic upgrade to a stronger verification
 mode. The CLI does not expose strict byte comparison; the GUI offers it as an
 explicit verification mode. Cleanup audit records may use File ID, hard-link
-count, and allocated size for physical accounting; the main GUI's “预计释放”
-metric intentionally reports the total logical size of checked files. Use
+count, and allocated size for physical accounting; those estimates are not a
+v0.1 user-facing physical-space guarantee. The main GUI's “预计释放” metric
+intentionally reports the total logical size of checked files. Use
 `--metadata-only` for a metadata-only Everything smoke test.
 
 The GUI is a Win32 native UI inspired by Everything. WPF and WinUI are not part
@@ -176,6 +179,23 @@ See [TESTING.md](TESTING.md) for the default verification boundary. In
 particular, routine live checks must use `--metadata-only`, must not scan
 without a minimum size, run a strict byte comparison, or compute complete-file
 hashes.
+
+### Portable release package
+
+The v0.1 release shape is a portable x64 ZIP. Build the Release targets and
+generate `out/build/vs2022-x64/EveryTwins-0.1.0-win-x64.zip` with:
+
+```powershell
+. .\scripts\Enter-BuildEnv.ps1
+.\scripts\Invoke-Build.ps1 -Configuration Release
+Push-Location .\out\build\vs2022-x64
+cpack --config .\CPackConfig.cmake -C Release
+Pop-Location
+```
+
+The ZIP contains `everytwins_cli.exe`, `everytwins_gui.exe`, the project
+license, testing/use documentation, and third-party notices. It does not
+contain Everything 1.5; that remains a separately installed prerequisite.
 
 Useful CLI options:
 

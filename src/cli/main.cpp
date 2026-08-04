@@ -4,6 +4,8 @@
 #include "everytwins/sample_hasher.h"
 #include "everytwins/size_candidate_group.h"
 
+#include <windows.h>
+
 #include <algorithm>
 #include <cwctype>
 #include <exception>
@@ -41,7 +43,57 @@ struct SampleCandidate final {
 };
 
 void PrintUsage() {
-    std::wcout << everytwins::Text(everytwins::TextId::CliUsage);
+    const std::wstring usage(everytwins::Text(everytwins::TextId::CliUsage));
+    const HANDLE output = GetStdHandle(STD_OUTPUT_HANDLE);
+    DWORD console_mode{};
+    if (output != INVALID_HANDLE_VALUE &&
+        GetConsoleMode(output, &console_mode) != FALSE) {
+        DWORD written{};
+        if (WriteConsoleW(
+                output,
+                usage.data(),
+                static_cast<DWORD>(usage.size()),
+                &written,
+                nullptr) != FALSE) {
+            return;
+        }
+    }
+
+    const int utf8_size = WideCharToMultiByte(
+        CP_UTF8,
+        WC_ERR_INVALID_CHARS,
+        usage.data(),
+        static_cast<int>(usage.size()),
+        nullptr,
+        0,
+        nullptr,
+        nullptr);
+    if (utf8_size > 0) {
+        std::string utf8(static_cast<std::size_t>(utf8_size), '\0');
+        WideCharToMultiByte(
+            CP_UTF8,
+            WC_ERR_INVALID_CHARS,
+            usage.data(),
+            static_cast<int>(usage.size()),
+            utf8.data(),
+            utf8_size,
+            nullptr,
+            nullptr);
+        if (output != INVALID_HANDLE_VALUE) {
+            DWORD written{};
+            if (WriteFile(
+                    output,
+                    utf8.data(),
+                    static_cast<DWORD>(utf8.size()),
+                    &written,
+                    nullptr) != FALSE) {
+                return;
+            }
+        }
+        std::cout << utf8;
+        return;
+    }
+    std::wcout << usage;
 }
 
 std::wstring LowerAscii(std::wstring value) {
