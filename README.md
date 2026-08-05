@@ -219,12 +219,19 @@ ctest --test-dir .\out\build\vs2022-x64 -C Debug --output-on-failure
 
 For a reusable native-GUI smoke check against an explicitly provided test
 directory, use `scripts/Invoke-GuiSmokeTest.ps1`. It selects unlimited size and
-sample-hash verification, checks window responsiveness and progressive rows,
-and never invokes cleanup:
+sample-hash verification, checks window responsiveness and progressive rows;
+add `-SelectFirstGroup -ExpandFirstGroup` to exercise the parent/child
+checkboxes:
 
 ```powershell
 .\scripts\Invoke-GuiSmokeTest.ps1 -TestRoot 'T:\test\1'
+.\scripts\Invoke-GuiSmokeTest.ps1 -TestRoot 'T:\test\1' -SelectFirstGroup -ExpandFirstGroup
 ```
+
+The destructive cleanup path is opt-in and limited to an explicitly disposable
+test root. `-ExerciseCleanup -ConfirmRecycleBinCleanup` handles the confirmation
+dialog, detects a GUI crash, and verifies that the result list shrinks after the
+first selected group is moved to the Recycle Bin.
 
 For product scope, safety guarantees, and later milestones, read
 [planning/codex-plan-v0.1.md](planning/codex-plan-v0.1.md).

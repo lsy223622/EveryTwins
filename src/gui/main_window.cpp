@@ -1605,10 +1605,6 @@ public:
             DeleteObject(preview_bitmap_);
             preview_bitmap_ = nullptr;
         }
-        if (result_state_images_ != nullptr) {
-            ImageList_Destroy(result_state_images_);
-            result_state_images_ = nullptr;
-        }
         if (ui_font_ != nullptr) {
             DeleteObject(ui_font_);
         }
@@ -1687,24 +1683,21 @@ private:
         }
         case WM_DPICHANGED: {
             UpdateUiFont(HIWORD(w_param));
-            RebuildResultStateImageList(HIWORD(w_param));
             const auto* suggested = reinterpret_cast<const RECT*>(l_param);
-            if (SetWindowPos(
+            SetWindowPos(
                 hwnd_,
                 nullptr,
                 suggested->left,
                 suggested->top,
                 suggested->right - suggested->left,
                 suggested->bottom - suggested->top,
-                SWP_NOZORDER | SWP_NOACTIVATE) == FALSE) {
-                LayoutControls();
-            }
+                SWP_NOZORDER | SWP_NOACTIVATE);
+            LayoutControls();
             return 0;
         }
         case WM_SETTINGCHANGE:
         case WM_FONTCHANGE:
             UpdateUiFont(GetDpiForWindow(hwnd_));
-            RebuildResultStateImageList(GetDpiForWindow(hwnd_));
             LayoutControls();
             return 0;
         case WM_CONTEXTMENU:
@@ -1979,7 +1972,6 @@ private:
         // Keep the control native, but select the Explorer theme subclass so
         // its list and header follow the current Windows visual style.
         SetWindowTheme(results_, L"Explorer", nullptr);
-        RebuildResultStateImageList(GetDpiForWindow(hwnd_));
         for (int index = 0; index < static_cast<int>(std::size(kResultColumns)); ++index) {
             AddResultColumn(index, kResultColumns[index]);
         }
@@ -2130,7 +2122,11 @@ private:
         GetTextMetricsW(device_context, &metrics);
         SelectObject(device_context, previous_font);
         ReleaseDC(hwnd_, device_context);
-        return metrics.tmHeight + metrics.tmExternalLeading;
+        // External leading is spacing between multiple text lines. It is not
+        // part of the single-line glyph box used by the controls in this
+        // window; including it makes the shared row box taller and moves
+        // native control text away from the label baseline at high DPI.
+        return metrics.tmHeight;
     }
 
     [[nodiscard]] int ResultColumnWidth(const ResultColumnSpec& specification, const UINT dpi) const {
@@ -2305,6 +2301,26 @@ private:
                 GetSystemMetricsForDpi(SM_CYMENUCHECK, dpi)));
     }
 
+    [[nodiscard]] static int ResultCheckboxSide(
+        const UINT dpi,
+        const HTHEME theme,
+        const HDC device_context) {
+        if (theme != nullptr && device_context != nullptr) {
+            SIZE theme_size{};
+            if (SUCCEEDED(GetThemePartSize(
+                    theme,
+                    device_context,
+                    BP_CHECKBOX,
+                    CBS_UNCHECKEDNORMAL,
+                    nullptr,
+                    TS_DRAW,
+                    &theme_size))) {
+                return (std::max)(theme_size.cx, theme_size.cy);
+            }
+        }
+        return ResultCheckboxSide(dpi);
+    }
+
     [[nodiscard]] static int ResultCheckboxLeftInset(const UINT dpi) {
         // Match the list-view state image's left inset instead of centering
         // the header glyph in the whole first cell.
@@ -2327,19 +2343,22 @@ private:
         if (side <= 0) {
             return;
         }
-        HIMAGELIST image_list = ImageList_Create(side, side, ILC_COLOR32, 3, 0);
+        HIMAGELIST image_list = ImageList_Create(side, side, ILC_COLOR32 | ILC_MASK, 3, 0);
         if (image_list == nullptr) {
             return;
         }
 
-        HTHEME theme = OpenThemeData(results_, L"Button");
-        bool success = true;
-        for (const int state : {CBS_UNCHECKEDNORMAL, CBS_MIXEDNORMAL, CBS_CHECKEDNORMAL}) {
-            HDC device_context = CreateCompatibleDC(nullptr);
-            if (device_context == nullptr) {
-                success = false;
-                break;
-            }
+        // Render the theme twice: the first bitmap keeps the actual themed
+        // colors, while the second uses a sentinel background to identify
+        // untouched pixels for the image-list mask. A white color key is not
+        // safe here because the checked and mixed checkbox glyphs themselves
+        // contain white pixels.
+        constexpr std::uint32_t kProbeColor = 0x00FF00FFU;
+        const std::uint32_t canvas_color = static_cast<std::uint32_t>(GetSysColor(COLOR_WINDOW));
+        const auto create_canvas = [side](
+                                        const std::uint32_t fill_color,
+                                        const HDC device_context,
+                                        void*& pixels) -> HBITMAP {
             BITMAPINFO bitmap_info{};
             bitmap_info.bmiHeader.biSize = sizeof(bitmap_info.bmiHeader);
             bitmap_info.bmiHeader.biWidth = side;
@@ -2347,7 +2366,6 @@ private:
             bitmap_info.bmiHeader.biPlanes = 1;
             bitmap_info.bmiHeader.biBitCount = 32;
             bitmap_info.bmiHeader.biCompression = BI_RGB;
-            void* pixels = nullptr;
             HBITMAP bitmap = CreateDIBSection(
                 device_context,
                 &bitmap_info,
@@ -2355,47 +2373,136 @@ private:
                 &pixels,
                 nullptr,
                 0);
-            if (bitmap == nullptr || pixels == nullptr) {
-                if (bitmap != nullptr) {
-                    DeleteObject(bitmap);
+            if (bitmap != nullptr && pixels != nullptr) {
+                const std::size_t pixel_count = static_cast<std::size_t>(side) * static_cast<std::size_t>(side);
+                std::fill_n(static_cast<std::uint32_t*>(pixels), pixel_count, fill_color);
+            }
+            return bitmap;
+        };
+
+        HTHEME theme = OpenThemeData(results_, L"Button");
+        bool success = true;
+        for (const int state : {CBS_UNCHECKEDNORMAL, CBS_MIXEDNORMAL, CBS_CHECKEDNORMAL}) {
+            HDC color_context = CreateCompatibleDC(nullptr);
+            HDC probe_context = CreateCompatibleDC(nullptr);
+            if (color_context == nullptr || probe_context == nullptr) {
+                if (color_context != nullptr) {
+                    DeleteDC(color_context);
                 }
-                DeleteDC(device_context);
+                if (probe_context != nullptr) {
+                    DeleteDC(probe_context);
+                }
                 success = false;
                 break;
             }
-            const std::size_t pixel_count = static_cast<std::size_t>(side) * static_cast<std::size_t>(side);
-            std::fill_n(static_cast<std::uint32_t*>(pixels), pixel_count, 0x00FFFFFFU);
-            const HGDIOBJ previous_bitmap = SelectObject(device_context, bitmap);
+            void* color_pixels = nullptr;
+            void* probe_pixels = nullptr;
+            HBITMAP color_bitmap = create_canvas(canvas_color, color_context, color_pixels);
+            HBITMAP probe_bitmap = create_canvas(kProbeColor, probe_context, probe_pixels);
+            if (color_bitmap == nullptr || color_pixels == nullptr ||
+                probe_bitmap == nullptr || probe_pixels == nullptr) {
+                if (color_bitmap != nullptr) {
+                    DeleteObject(color_bitmap);
+                }
+                if (probe_bitmap != nullptr) {
+                    DeleteObject(probe_bitmap);
+                }
+                DeleteDC(color_context);
+                DeleteDC(probe_context);
+                success = false;
+                break;
+            }
+            const HGDIOBJ previous_color_bitmap = SelectObject(color_context, color_bitmap);
+            const HGDIOBJ previous_probe_bitmap = SelectObject(probe_context, probe_bitmap);
             RECT bounds{0, 0, side, side};
-            HRESULT draw_result = E_FAIL;
+            bool theme_drawn = false;
             if (theme != nullptr) {
-                draw_result = DrawThemeBackground(
+                const HRESULT color_result = DrawThemeBackground(
                     theme,
-                    device_context,
+                    color_context,
                     BP_CHECKBOX,
                     state,
                     &bounds,
                     nullptr);
+                const HRESULT probe_result = DrawThemeBackground(
+                    theme,
+                    probe_context,
+                    BP_CHECKBOX,
+                    state,
+                    &bounds,
+                    nullptr);
+                theme_drawn = SUCCEEDED(color_result) && SUCCEEDED(probe_result);
             }
-            if (FAILED(draw_result)) {
+            if (!theme_drawn) {
+                const std::size_t pixel_count = static_cast<std::size_t>(side) * static_cast<std::size_t>(side);
+                std::fill_n(static_cast<std::uint32_t*>(color_pixels), pixel_count, canvas_color);
+                std::fill_n(static_cast<std::uint32_t*>(probe_pixels), pixel_count, kProbeColor);
                 UINT frame_state = state == CBS_MIXEDNORMAL ? DFCS_BUTTON3STATE : DFCS_BUTTONCHECK;
                 if (state == CBS_CHECKEDNORMAL) {
                     frame_state |= DFCS_CHECKED;
                 }
-                DrawFrameControl(device_context, &bounds, DFC_BUTTON, frame_state);
+                DrawFrameControl(color_context, &bounds, DFC_BUTTON, frame_state);
+                DrawFrameControl(probe_context, &bounds, DFC_BUTTON, frame_state);
             }
-            SelectObject(device_context, previous_bitmap);
-            // GDI drawing into a 32-bit DIB does not consistently populate the
-            // alpha channel. Treat the white canvas as transparent and retain
-            // all non-white theme pixels for the state image list.
-            auto* pixel_values = static_cast<std::uint32_t*>(pixels);
+            const std::size_t pixel_count = static_cast<std::size_t>(side) * static_cast<std::size_t>(side);
+            auto* color_values = static_cast<std::uint32_t*>(color_pixels);
+            const auto* probe_values = static_cast<const std::uint32_t*>(probe_pixels);
+            const int mask_stride = ((side + 31) / 32) * 4;
+            BITMAPINFO mask_info{};
+            mask_info.bmiHeader.biSize = sizeof(mask_info.bmiHeader);
+            mask_info.bmiHeader.biWidth = side;
+            mask_info.bmiHeader.biHeight = -side;
+            mask_info.bmiHeader.biPlanes = 1;
+            mask_info.bmiHeader.biBitCount = 1;
+            mask_info.bmiHeader.biCompression = BI_RGB;
+            void* mask_pixels = nullptr;
+            HBITMAP mask_bitmap = CreateDIBSection(
+                color_context,
+                &mask_info,
+                DIB_RGB_COLORS,
+                &mask_pixels,
+                nullptr,
+                0);
+            if (mask_bitmap == nullptr || mask_pixels == nullptr) {
+                SelectObject(color_context, previous_color_bitmap);
+                SelectObject(probe_context, previous_probe_bitmap);
+                DeleteObject(color_bitmap);
+                DeleteObject(probe_bitmap);
+                if (mask_bitmap != nullptr) {
+                    DeleteObject(mask_bitmap);
+                }
+                DeleteDC(color_context);
+                DeleteDC(probe_context);
+                success = false;
+                break;
+            }
+            std::fill_n(
+                static_cast<std::uint8_t*>(mask_pixels),
+                static_cast<std::size_t>(mask_stride) * static_cast<std::size_t>(side),
+                static_cast<std::uint8_t>(0xFFU));
+            const std::uint32_t probe_rgb = kProbeColor & 0x00FFFFFFU;
+            for (int y = 0; y < side; ++y) {
+                auto* mask_row = static_cast<std::uint8_t*>(mask_pixels) + y * mask_stride;
+                for (int x = 0; x < side; ++x) {
+                    if ((probe_values[static_cast<std::size_t>(y) * static_cast<std::size_t>(side) +
+                                      static_cast<std::size_t>(x)] & 0x00FFFFFFU) != probe_rgb) {
+                        // A zero mask bit keeps the corresponding image pixel;
+                        // untouched sentinel pixels remain transparent.
+                        mask_row[x / 8] &= static_cast<std::uint8_t>(~(0x80U >> (x % 8)));
+                    }
+                }
+            }
             for (std::size_t index = 0U; index < pixel_count; ++index) {
-                const std::uint32_t rgb = pixel_values[index] & 0x00FFFFFFU;
-                pixel_values[index] = rgb == 0x00FFFFFFU ? 0U : (rgb | 0xFF000000U);
+                color_values[index] = (color_values[index] & 0x00FFFFFFU) | 0xFF000000U;
             }
-            const int added = ImageList_Add(image_list, bitmap, nullptr);
-            DeleteObject(bitmap);
-            DeleteDC(device_context);
+            SelectObject(color_context, previous_color_bitmap);
+            SelectObject(probe_context, previous_probe_bitmap);
+            const int added = ImageList_Add(image_list, color_bitmap, mask_bitmap);
+            DeleteObject(mask_bitmap);
+            DeleteObject(color_bitmap);
+            DeleteObject(probe_bitmap);
+            DeleteDC(color_context);
+            DeleteDC(probe_context);
             if (added < 0) {
                 success = false;
                 break;
@@ -2412,16 +2519,22 @@ private:
         ListView_SetImageList(results_, result_state_images_, LVSIL_STATE);
     }
 
-    static void SetComboBoxSelectionHeight(const HWND combo_box, const int height) {
+    static void SetComboBoxSelectionHeight(const HWND combo_box, const int height, const UINT dpi) {
         if (combo_box != nullptr) {
             // -1 selects the edit/static selection field rather than a list
-            // item. Without this, a themed combo can paint a shorter visible
-            // field inside the row-sized HWND at high DPI.
+            // item. The selection field sits inside the themed frame, so its
+            // height must leave the frame border inside the row-sized HWND;
+            // using the full HWND height shifts the text baseline downward at
+            // larger DPI values.
+            const int border = (std::max)(1, GetSystemMetricsForDpi(SM_CYBORDER, dpi));
+            const int selection_height = (std::max)(
+                ScaleForDpi(12, dpi),
+                height - border * 2);
             SendMessageW(
                 combo_box,
                 CB_SETITEMHEIGHT,
                 static_cast<WPARAM>(-1),
-                height);
+                selection_height);
         }
     }
 
@@ -2492,11 +2605,11 @@ private:
         const int controls_bottom = verification_y + row_height;
         if (applied_row_height_ != row_height) {
             applied_row_height_ = row_height;
-            SetComboBoxSelectionHeight(scope_combo_, row_height);
-            SetComboBoxSelectionHeight(scope_path_, row_height);
-            SetComboBoxSelectionHeight(minimum_size_combo_, row_height);
-            SetComboBoxSelectionHeight(scan_order_combo_, row_height);
-            SetComboBoxSelectionHeight(verification_combo_, row_height);
+            SetComboBoxSelectionHeight(scope_combo_, row_height, dpi);
+            SetComboBoxSelectionHeight(scope_path_, row_height, dpi);
+            SetComboBoxSelectionHeight(minimum_size_combo_, row_height, dpi);
+            SetComboBoxSelectionHeight(scan_order_combo_, row_height, dpi);
+            SetComboBoxSelectionHeight(verification_combo_, row_height, dpi);
             SendMessageW(status_, SB_SETMINHEIGHT, row_height, 0);
         }
         SendMessageW(status_, WM_SIZE, 0, 0);
@@ -3197,7 +3310,6 @@ private:
                 return CDRF_NOTIFYSUBITEMDRAW | CDRF_NOTIFYPOSTPAINT;
             }
             if (custom->nmcd.dwDrawStage == CDDS_ITEMPOSTPAINT &&
-                result_state_images_ == nullptr &&
                 custom->nmcd.dwItemSpec < result_display_rows_.size()) {
                 DrawResultCheckbox(*custom, static_cast<std::size_t>(custom->nmcd.dwItemSpec));
             }
@@ -3269,14 +3381,12 @@ private:
             return 0;
         }
         const ResultDisplayRow& row = result_display_rows_[static_cast<std::size_t>(display->item.iItem)];
+        if (row.group_index >= result_groups_.size() ||
+            row.group_index >= result_file_checked_.size() ||
+            !result_groups_[row.group_index]) {
+            return 0;
+        }
         const DuplicateGroup& group = *result_groups_[row.group_index];
-        display->item.mask |= LVIF_STATE;
-        display->item.stateMask = LVIS_STATEIMAGEMASK;
-        const ResultCheckState check_state = ResultRowCheckState(static_cast<std::size_t>(display->item.iItem));
-        display->item.state = INDEXTOSTATEIMAGEMASK(
-            check_state == ResultCheckState::Unchecked
-                ? 1
-                : check_state == ResultCheckState::Mixed ? 2 : 3);
         if ((display->item.mask & LVIF_TEXT) == 0U) {
             return 0;
         }
@@ -3462,6 +3572,9 @@ private:
             return ResultCheckState::Unchecked;
         }
         const ResultDisplayRow& row = result_display_rows_[row_index];
+        if (row.group_index >= result_file_checked_.size()) {
+            return ResultCheckState::Unchecked;
+        }
         const std::vector<bool>& checked = result_file_checked_[row.group_index];
         if (row.kind == ResultRowKind::File) {
             return row.file_index < checked.size() && checked[row.file_index]
@@ -3515,11 +3628,9 @@ private:
     void DrawResultCheckbox(const NMLVCUSTOMDRAW& custom, const std::size_t row_index) const {
         const ResultCheckState check_state = ResultRowCheckState(row_index);
         const UINT dpi = GetDpiForWindow(hwnd_);
-        const int side = ResultCheckboxSide(dpi);
         const int state = check_state == ResultCheckState::Unchecked
             ? CBS_UNCHECKEDNORMAL
             : check_state == ResultCheckState::Mixed ? CBS_MIXEDNORMAL : CBS_CHECKEDNORMAL;
-        HTHEME theme = OpenThemeData(results_, L"Button");
         RECT cell = custom.nmcd.rc;
         if (!ListView_GetSubItemRect(
             results_,
@@ -3529,6 +3640,8 @@ private:
             &cell)) {
             return;
         }
+        HTHEME theme = OpenThemeData(results_, L"Button");
+        const int side = ResultCheckboxSide(dpi, theme, custom.nmcd.hdc);
         if (side <= 2 || cell.right - cell.left < side || cell.bottom - cell.top < side) {
             if (theme != nullptr) {
                 CloseThemeData(theme);
@@ -3564,19 +3677,22 @@ private:
             return;
         }
         const UINT dpi = GetDpiForWindow(hwnd_);
-        const int side = ResultCheckboxSide(dpi);
         const int width = item_rect.right - item_rect.left;
         const int height = item_rect.bottom - item_rect.top;
-        if (side <= 2 || width < side || height < side) {
-            return;
-        }
-        const int left = item_rect.left + ResultCheckboxLeftInset(dpi);
-        const int top = item_rect.top + (height - side) / 2;
         const ResultCheckState check_state = ResultHeaderCheckState();
         const int state = check_state == ResultCheckState::Unchecked
             ? CBS_UNCHECKEDNORMAL
             : check_state == ResultCheckState::Mixed ? CBS_MIXEDNORMAL : CBS_CHECKEDNORMAL;
         HTHEME theme = OpenThemeData(results_, L"Button");
+        const int side = ResultCheckboxSide(dpi, theme, hdc);
+        if (side <= 2 || width < side || height < side) {
+            if (theme != nullptr) {
+                CloseThemeData(theme);
+            }
+            return;
+        }
+        const int left = item_rect.left + ResultCheckboxLeftInset(dpi);
+        const int top = item_rect.top + (height - side) / 2;
         RECT box{left, top, left + side, top + side};
         if (theme != nullptr) {
             const HRESULT draw_result = DrawThemeBackground(theme, hdc, BP_CHECKBOX, state, &box, nullptr);
@@ -3984,6 +4100,11 @@ private:
                 event.group_id,
                 event.path);
             if (removed) {
+                // Removing the last file can erase the whole group. The
+                // virtual list keeps its own row descriptors, so rebuild them
+                // before the next paint/dispinfo request can use a stale group
+                // index.
+                RebuildResultDisplayRows();
                 SetStatus(FormatText(
                     TextId::GuiCleanupItemMovedTemplate,
                     {std::to_wstring(event.completed_count),

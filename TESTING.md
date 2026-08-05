@@ -72,12 +72,15 @@ Windows Shell recycle operation.
 `scripts/Invoke-GuiSmokeTest.ps1` drives the native window through its stable
 Win32 control IDs. It selects a single test directory, unlimited minimum size,
 and sample-hash verification, starts a scan, checks that the window remains
-responsive, and reports whether the virtual result list received rows. It never
-opens the cleanup command or deletes files. The default root is `T:\test\1`;
-pass `-TestRoot` to use another disposable directory:
+responsive, and reports whether the virtual result list received rows. The
+optional `-SelectFirstGroup -ExpandFirstGroup` path also performs the first
+group selection and expansion so the parent and child checkbox states are
+exercised. The default root is `T:\test\1`; pass `-TestRoot` to use another
+disposable directory:
 
 ```powershell
 .\scripts\Invoke-GuiSmokeTest.ps1 -TestRoot 'T:\test\1'
+.\scripts\Invoke-GuiSmokeTest.ps1 -TestRoot 'T:\test\1' -SelectFirstGroup -ExpandFirstGroup
 ```
 
 Use `-KeepOpen` when a manual visual check should follow the automated steps.
@@ -85,6 +88,16 @@ Because sample-hash mode reads small candidates and samples large candidates,
 the test root must contain only files the user has explicitly provided for
 testing. The script is intentionally separate from the core fixture suite so
 it can be rerun after UI changes without connecting to the test harness.
+
+The real cleanup path is opt-in and requires a second explicit switch because
+it moves the first selected group into the Windows Recycle Bin. Use it only
+with an isolated disposable root; the script handles the confirmation dialog,
+fails if the GUI process exits during cleanup, and checks that the result list
+shrinks:
+
+```powershell
+.\scripts\Invoke-GuiSmokeTest.ps1 -TestRoot 'T:\test\1' -ExerciseCleanup -ConfirmRecycleBinCleanup
+```
 
 ## Release package check
 
