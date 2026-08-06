@@ -1,5 +1,7 @@
 #include "main_window.h"
 
+#include "resource.h"
+
 #include "everytwins/cleanup_batch.h"
 #include "everytwins/physical_space.h"
 #include "everytwins/scan_session.h"
@@ -1611,6 +1613,20 @@ public:
     }
 
     [[nodiscard]] bool Create(const HINSTANCE instance, const int show_command) {
+        const HICON large_icon = static_cast<HICON>(LoadImageW(
+            instance,
+            MAKEINTRESOURCEW(IDI_EVERYTWINS),
+            IMAGE_ICON,
+            GetSystemMetrics(SM_CXICON),
+            GetSystemMetrics(SM_CYICON),
+            LR_DEFAULTCOLOR));
+        const HICON small_icon = static_cast<HICON>(LoadImageW(
+            instance,
+            MAKEINTRESOURCEW(IDI_EVERYTWINS),
+            IMAGE_ICON,
+            GetSystemMetrics(SM_CXSMICON),
+            GetSystemMetrics(SM_CYSMICON),
+            LR_DEFAULTCOLOR));
         const WNDCLASSEXW window_class{
             sizeof(window_class),
             0,
@@ -1618,12 +1634,12 @@ public:
             0,
             0,
             instance,
-            LoadIconW(nullptr, IDI_APPLICATION),
+            large_icon != nullptr ? large_icon : LoadIconW(nullptr, IDI_APPLICATION),
             LoadCursorW(nullptr, IDC_ARROW),
             reinterpret_cast<HBRUSH>(COLOR_WINDOW + 1),
             nullptr,
             kWindowClassName,
-            LoadIconW(nullptr, IDI_APPLICATION)};
+            small_icon != nullptr ? small_icon : LoadIconW(nullptr, IDI_APPLICATION)};
         if (RegisterClassExW(&window_class) == 0 && GetLastError() != ERROR_CLASS_ALREADY_EXISTS) {
             return false;
         }

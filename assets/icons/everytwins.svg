@@ -1,0 +1,58 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<svg xmlns="http://www.w3.org/2000/svg"
+     width="256"
+     height="256"
+     viewBox="0 0 256 256"
+     role="img"
+     aria-labelledby="title desc">
+  <title id="title">EveryTwins</title>
+  <desc id="desc">Two overlapping magnifying glasses representing duplicate files.</desc>
+
+  <defs>
+    <linearGradient id="everything-orange"
+                    x1="70"
+                    y1="32"
+                    x2="202"
+                    y2="224"
+                    gradientUnits="userSpaceOnUse">
+      <stop offset="0" stop-color="#FF9200"/>
+      <stop offset="0.3" stop-color="#FF5200"/>
+      <stop offset="0.68" stop-color="#FF2000"/>
+      <stop offset="1" stop-color="#D30B0B"/>
+    </linearGradient>
+  </defs>
+
+  <!-- Each magnifying glass is one compound silhouette, so its ring and handle
+       share exactly one 4px contour and have no internal joint stroke. -->
+  <path d="M44.126 127.849
+           Q46.773 131.507 43.944 134.336
+           L18.640 159.640
+           A9 9 0 0 0 31.360 172.360
+           L57.140 146.580
+           Q59.968 143.752 63.814 146.118
+           A57.5 57.5 0 1 0 44.126 127.849 Z
+           M130.5 96
+           A38.5 38.5 0 1 0 53.5 96
+           A38.5 38.5 0 1 0 130.5 96 Z"
+        fill="url(#everything-orange)"
+        fill-rule="evenodd"
+        stroke="#6D1010"
+        stroke-width="4"
+        stroke-linejoin="round"/>
+
+  <path d="M168.733 185.847
+           Q172.863 183.270 175.576 186.209
+           L209.020 222.440
+           A9.5 9.5 0 0 0 222.980 209.560
+           L189.462 173.248
+           Q186.748 170.309 189.604 166.366
+           A62 62 0 1 0 168.733 185.847 Z
+           M180 132
+           A42 42 0 1 0 96 132
+           A42 42 0 1 0 180 132 Z"
+        fill="url(#everything-orange)"
+        fill-rule="evenodd"
+        stroke="#6D1010"
+        stroke-width="4"
+        stroke-linejoin="round"/>
+</svg>

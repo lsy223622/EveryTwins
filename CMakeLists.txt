@@ -122,6 +122,7 @@ add_executable(everytwins_gui WIN32
     src/gui/main.cpp
     src/gui/main_window.cpp
     src/gui/everytwins_gui.manifest
+    src/gui/everytwins.rc
 )
 
 target_link_libraries(everytwins_gui PRIVATE everytwins_core comctl32 shell32 uxtheme)
