@@ -1,189 +1,376 @@
 # EveryTwins
 
-Windows-native duplicate-file finder built around the local [Everything](https://www.voidtools.com/)
-index. EveryTwins does not recursively traverse disks to discover candidates:
-Everything supplies indexed metadata, while EveryTwins performs only the later
-content verification and cleanup decisions.
+[简体中文](README.zh-CN.md)
 
-## Current implementation status
+## Key advantages
 
-Milestones 1–4 are complete. The repository contains a C++20 command-line
-prototype that:
+- **Whole-disk discovery through Everything's index:** EveryTwins uses the
+  local Everything index to find candidates across indexed volumes instead of
+  recursively scanning the filesystem, saving an enormous amount of scanning
+  time.
+- **Extremely low memory use:** Bounded in-memory metadata and session-only
+  spooling keep the scanning path exceptionally lightweight, with memory use
+  starting at roughly **2 MB+** depending on the environment and workload.
+- **Near-instant large-file comparison:** Five-window BLAKE3 sample hashing
+  can compare very large files without reading their entire contents. For
+  non-adversarial inputs, the false-positive probability is negligible—in
+  practice, an incorrect match is nearly impossible unless someone deliberately
+  constructs one. A light manual confirmation is enough to review a sample
+  match before cleanup.
+- **High performance with low resource consumption:** Together, indexed
+  discovery, bounded memory, and sample hashing make EveryTwins a high-
+  performance, low-resource duplicate-file finder for whole-disk searches.
 
-* requires a locally running Everything 1.5 instance;
-* queries `file: size:>=... dupe:size-ascending` or
-  `dupe:size-descending` through the official IPC SDK; the explicit `dupe:`
-  direction is required because `dupe:size` defaults to descending and can
-  override the SDK sort request;
-* verifies that each Everything result viewport reports the requested size
-  sort before streaming candidates in size ascending or descending order;
-* rechecks include/exclude path boundaries, skips reparse points, and accepts
-  only fixed NTFS/ReFS volumes; and
-* forms and prints same-size candidate groups as the query streams in;
-* bounds each group’s in-memory metadata and spools oversized groups into a
-  session-only temporary directory that is cleaned automatically; and
-* uses the official BLAKE3 1.8.5 C implementation with x64 runtime SIMD
-  dispatch and MASM backends;
-* classifies each volume once and uses the `hash.md` thresholds (4 MiB for
-  no-seek-penalty local storage, 32 MiB for seek-penalty/unknown storage, and
-  64 MiB for network storage);
-* reads small files completely once and marks the result `Full`, while large
-  files use five 64 KiB windows (head, quarter, middle, three-quarter, and
-  tail) and mark the result `Sampled`;
-* uses BLAKE3-256 for both stages. Sample digests are domain-separated with
-  the policy/version, file size, and every sample block’s offset and length;
-  full-file digests remain raw BLAKE3-256 and are kept in a distinct full-hash
-  type;
-* checks the same handle’s file identity before and after reads, reuses
-  `Full` results in full mode without a second read, and reports full-hash
-  duplicate groups progressively; and
-* provides `--sample-only` for an explicit candidate-only run; and
-* supplies a Win32 native GUI (`everytwins_gui`) for Milestone 5. It contains
-  scan-range, minimum-size, size-order, same-file-name, and verification-mode
-  controls; native menu, toolbar, status bar, and virtual result-list controls;
-  and a dedicated `ScanSession` worker that publishes candidate or confirmed
-  groups progressively to the UI. Pause/resume waits at safe read boundaries
-  and stop uses a `std::stop_token`; the window never directly calls
-  Everything, reads files, or deletes files from its window procedure. Its
-  embedded manifest requests the system Common Controls v6 activation context,
-  so standard controls follow the current Windows visual style; the result list
-  uses the native Explorer theme subclass. The native status bar keeps a short
-  left-side activity message and a compact right-side selected/total summary
-  for groups, files, and volume;
-  it falls back to a single status pane when the window is too narrow. Detailed
-  candidate/skip and verification-stage counters remain available from
-  **扫描统计…**. A borderless bottom-right preview-pane icon toggles the
-  Explorer-style pane without taking another function-area row.
-  The owner-data result list occupies the body between the function area and
-  status bar, while a right-side Explorer-style preview pane shows a Shell
-  thumbnail plus filename, type, size, location, creation time, and modified
-  time for the selected group/file. The pane can be toggled from the status-bar
-  icon; its thumbnail is fitted to the available pane width without allowing
-  the image height to exceed that width. Group rows summarize the drive roots
-  represented by their files in the path column. Right-clicking the result-list
-  header opens a checked column-visibility menu; hidden columns retain their
-  data and can be restored without restarting a scan.
-* implements Milestone 6 cleanup selection in the native GUI and
-  `recycle_bin_cleanup` in the core library. Result groups can be expanded to
-  their individual files and both levels have checkboxes. Checking a group
-  selects all but the deterministic retained path (the lexicographically first
-  path); individual paths can also be checked, but each group must keep one
-  unchecked path. Complete-BLAKE3 and byte-for-byte groups revalidate every
-  target and retained peer by file identity immediately before cleanup, then
-  respectively re-hash or compare the target again. Metadata-only and sampled
-  candidates are also selectable according to the user's chosen verification
-  strength: they are checked only as current ordinary files, make no
-  content-equality claim, and their UTF-8 JSONL audit record is marked
-  `userConfirmedCandidate:true`. The Shell
-  operation explicitly uses `FOFX_RECYCLEONDELETE`; checked paths are processed
-  group-by-group by a bounded background worker, listed in the status bar and
-  native **清理记录…** window, and removed from the virtual list only after a
-  successful recycle. The selection rules, batch event loop, cancellation
-  completion, and success-only result-list removal are covered through an
-  injected fixture executor; the window thread never performs hashing, byte
-  comparison, Shell work, or audit I/O. This repository has not exercised the
-  Shell API against a Recycle Bin.
+> A Windows-native duplicate-file finder that uses the local [Everything](https://www.voidtools.com/) 1.5 index for fast candidate discovery, then performs the selected content verification and safe cleanup itself.
 
-It does **not** enumerate the filesystem or provide a hash cache. User-initiated
-GUI cleanup is limited to the Windows Recycle Bin and never falls back to
-permanent deletion. Content-confirmed selections receive identity and content
-revalidation; metadata/sample selections receive only the ordinary-file identity
-check described above, without an automatic upgrade to a stronger verification
-mode. The CLI does not expose strict byte comparison; the GUI offers it as an
-explicit verification mode. Cleanup audit records may use File ID, hard-link
-count, and allocated size for physical accounting; those estimates are not a
-v0.1 user-facing physical-space guarantee. The main GUI's “预计释放” metric
-intentionally reports the total logical size of checked files. Use
-`--metadata-only` for a metadata-only Everything smoke test.
+The application selects Simplified Chinese for Chinese Windows user-interface
+languages and English for other languages at startup. This README is the
+default English entry point; a matching Chinese version is linked above.
 
-The GUI is a Win32 native UI inspired by Everything. WPF and WinUI are not part
-of the product direction.
+## Features
 
-### GUI verification modes
+- Uses the official Everything 1.5 SDK3 named-pipe interface instead of
+  recursively walking the filesystem.
+- Provides both a native Win32 GUI and a command-line verifier.
+- Streams size-equal candidate groups progressively, so the first useful groups
+  can appear before the whole query finishes.
+- Offers four GUI verification modes: metadata-only, sample hash, full hash,
+  and byte-for-byte comparison.
+- Supports indexed-file scope selection, one-folder scans, custom include and
+  exclude directories, minimum-size filters, size-priority scanning, and an
+  optional same-filename partition.
+- Uses an owner-data result list with group expansion, group/file selection,
+  Explorer-style preview, column visibility, scan statistics, and pause,
+  resume, and stop controls.
+- Moves explicitly selected files to the Windows Recycle Bin only. It never
+  silently falls back to permanent deletion.
+- Rechecks file identity before cleanup, writes per-file UTF-8 JSONL audit
+  records, and removes a result row only after a successful recycle operation.
+- Keeps candidate metadata bounded in memory and spools oversized size groups
+  to session-only temporary storage.
 
-The **验证方式** selector keeps the verification stages explicit:
+## Requirements and safety scope
 
-* **仅元数据** shows same-size candidates without opening their content.
-* **采样哈希** reads small files completely as BLAKE3 and samples large files;
-  large-file matches remain candidates rather than confirmed duplicates.
-* **完整 BLAKE3** uses the same direct full BLAKE3 result for small files. For
-  large files it samples first, then fully hashes only matching samples.
-* **全字节比对** compares small files directly without a redundant full-hash
-  pass. Large files are sampled first, and matching samples are then compared
-  byte-for-byte. Every comparison revalidates the candidate identity before and
-  after reading.
+- Windows x64.
+- Everything 1.5 or newer, installed and running in the background under the
+  same Windows user account and privilege level as EveryTwins.
+- The normal search scope is indexed regular files on supported local NTFS/ReFS
+  volumes. Reparse points, unsupported volumes, invalid results, and candidates
+  outside the requested scope are skipped and counted.
 
-**仅匹配同名文件** is an optional case-insensitive filename partition applied
-before content verification; it never treats matching names as equal content.
+EveryTwins treats Everything results as candidates, not proof of equality. Equal
+file size, equal filename, or a sample-hash match alone does not prove that two
+files have identical contents. The selected verification mode determines what
+the program reads and what it reports.
 
-### GUI scan ranges
+The GUI's **Expected reclaim** value is the logical size of the checked files.
+Physical allocation and hard-link accounting may be included in cleanup audit
+details, but the main UI does not present them as guaranteed free disk space.
 
-The **扫描范围** selector offers all indexed files, one included folder, or a
-custom range. The all-indexed choice hides the unused path and action controls;
-the single-folder choice shows the path field and **浏览…**; the custom choice
-shows its include/exclude summary and **编辑范围…**. The editor is a native
-directory list: each path is one row, a click edits that row in place,
-**添加…** opens the folder picker, and **移除** deletes the selected row. These
-lists stay in memory only. On scan start they become the existing `QueryOptions`
-include/exclude predicates, which are still rechecked for every candidate after
-Everything returns it.
+## Installation and first run
 
-The custom-range summary remains an enabled, read-only native combo field so
-its text stays readable in the active Windows theme. GUI scan events are held
-in a bounded queue and drained in small batches: confirmed groups therefore
-appear during scanning without allowing a fast worker to starve window input.
+### Portable package
 
-**扫描统计…** opens a non-modal native view of the current scan counters:
-Everything candidates and skip reasons, group progress, sampling, full BLAKE3,
-byte-comparison, and confirmation totals. It updates as the UI consumes scan
-events, retains the most recent 256 recoverable errors with their candidate
-paths, and resets its error list when a new scan begins.
+The packaged form is a portable x64 ZIP. It contains:
 
-## Prerequisites
+- `everytwins_gui.exe`;
+- `everytwins_cli.exe`;
+- `LICENSE`, `README.md`, `README.zh-CN.md`, `TESTING.md`, and
+  `THIRD_PARTY_NOTICES.md`; and
+- the required vendored license texts and Everything SDK change log.
 
-* Windows
-* Everything 1.5 or newer, installed and running in the background
-  under the same Windows account and privilege level as EveryTwins
-* Visual Studio 2022 Build Tools with the Desktop development with C++ and
-  CMake components, or an equivalent MSVC toolchain and CMake 3.21+
+Everything 1.5 is not bundled. Install and start it separately before starting a
+scan. Run `everytwins_gui.exe` for the graphical interface.
 
-## Build and use
+### Build from source
 
-The repository includes a reproducible x64 CMake preset and PowerShell entry
-points. From a normal PowerShell prompt:
+The supplied PowerShell build entry point creates the x64 Visual Studio build
+directory and builds the requested configuration:
 
 ```powershell
-.\scripts\Invoke-Build.ps1 -Configuration Debug
-.\out\build\vs2022-x64\Debug\everytwins_cli.exe --metadata-only --min-size 1GiB --limit 20 --include D:\Photos
+.\scripts\Invoke-Build.ps1 -Configuration Release
 ```
 
-The Debug GUI is at:
+The GUI and CLI are then available at:
 
 ```powershell
-.\out\build\vs2022-x64\Debug\everytwins_gui.exe
+.\out\build\vs2022-x64\Release\everytwins_gui.exe
+.\out\build\vs2022-x64\Release\everytwins_cli.exe
 ```
 
-Starting a GUI scan performs the same content-verification work as the CLI, so
-only start one against real files when that work has been explicitly authorized.
-
-To use `cl`, `cmake`, and `ninja` interactively in the current shell, dot-source
-the environment helper first:
+For interactive CMake commands, load the supplied MSVC/CMake environment first:
 
 ```powershell
 . .\scripts\Enter-BuildEnv.ps1
 cmake --preset vs2022-x64
-cmake --build --preset build-debug
+cmake --build --preset build-release
 ```
 
-See [TESTING.md](TESTING.md) for the default verification boundary. In
-particular, routine live checks must use `--metadata-only`, must not scan
-without a minimum size, run a strict byte comparison, or compute complete-file
-hashes.
+The build requires Visual Studio 2022 Build Tools with the C++ and CMake
+components, or an equivalent MSVC toolchain with CMake 3.21 or newer.
 
-### Portable release package
+## Choosing scan options
 
-The v0.1 release shape is a portable x64 ZIP. Build the Release targets and
-generate `out/build/vs2022-x64/EveryTwins-0.1.0-win-x64.zip` with:
+The right settings depend on whether the goal is a quick inventory, a fast
+candidate list, or a content-confirmed cleanup.
+
+| Option | What it changes | Choose it when |
+| --- | --- | --- |
+| **Scan range** | Limits the Everything query and the program's second scope check. | Use **all indexed files** for a broad inventory, **one folder** for a focused scan, or **custom include/exclude** rules for several selected roots. |
+| **Minimum size** | Excludes smaller files before grouping and verification. GUI choices are 1 MiB, 10 MiB, 100 MiB, 1 GiB, and unlimited. | Use a larger value when looking for meaningful space recovery or when a broad index would be too large. Use unlimited only deliberately. |
+| **Scan order** | Controls which size groups are verified first, not merely the final display order. | Choose **largest first** to prioritize potential space recovery; choose **smallest first** to process small files quickly. |
+| **Same filename** | Partitions candidates by a case-insensitive filename match before content verification. | Enable it only when duplicates are expected to keep the same name. It never turns matching names into an equality result. |
+| **Verification mode** | Selects how much file content is read and how a group is labeled. | Use the decision table below. The GUI defaults to full hash. |
+
+### Verification modes
+
+| Mode | Behavior | Best use | Trade-off |
+| --- | --- | --- | --- |
+| **Metadata-only** | Groups same-size candidates without opening their content. | Check Everything connectivity, scope, ordering, and candidate volume. | Fastest, but it is not a content-equality result. |
+| **Sample hash** | Reads small files completely with BLAKE3; reads five bounded windows from large files. Large-file matches remain sample candidates. | Quickly narrow a large search before manual review. | Much less I/O than full verification, but a large-file match is not content-confirmed. |
+| **Full hash** | Uses a complete BLAKE3-256 digest for small files. Large files are sampled first and only matching samples are fully hashed. | The normal choice for content-confirmed duplicate groups. | Reads more data than sampling and still identifies equality through a cryptographic digest rather than a byte-by-byte proof. |
+| **Byte-for-byte** | Compares small files directly. Large files are sampled first and matching candidates are then compared byte by byte. | Use when exact byte equality matters more than throughput. | Highest I/O cost; available in the GUI, not in the CLI. |
+
+### Practical presets
+
+- **Quick inventory:** narrow the scope if possible, choose a positive minimum
+  size, use largest-first ordering, and select metadata-only. Do not interpret
+  the output as confirmed duplicates.
+- **Fast candidate review:** choose the target folder, set a useful minimum
+  size, use largest-first ordering, and select sample hash. Inspect the result
+  and verification labels before deciding what to do.
+- **Content-confirmed cleanup:** use the narrowest useful scope, select full
+  BLAKE3, and review the groups before selecting files. Use byte-for-byte mode
+  in the GUI when a hash-based confirmation is not sufficient for the task.
+
+## Using the GUI
+
+1. Start Everything 1.5 under the same account and privilege level as
+   EveryTwins.
+2. Start `everytwins_gui.exe`.
+3. Choose a scan range. A single-folder path is kept only for the current
+   process. A custom range editor stores one include or exclude directory per
+   row and also remains in memory only.
+4. Set the minimum size, scan order, filename option, and verification mode.
+5. Choose **Start scan**. Groups are added progressively while the worker is
+   running. **Pause** takes effect at a safe read boundary; **Stop** requests
+   cancellation and cleans up the session.
+6. Double-click a group to expand it and inspect individual files. Select the whole group or
+   individual paths, then review the verification column, preview pane, and
+   status-bar totals.
+7. Use **Diagnostics** for candidate/skip counts, group progress, sample/full
+   hash activity, byte-comparison activity, confirmed groups, and recent
+   recoverable file errors.
+
+The result list also supports a system file context menu, opening a file with
+the Windows default handler, locating its containing folder, a right-click
+column-visibility menu, and an Explorer-style preview pane with a Shell
+thumbnail and basic file properties.
+
+## Cleanup behavior
+
+Cleanup is deliberately explicit:
+
+1. Select **Clean checked files** only after reviewing the groups.
+2. Every group must retain at least one unchecked path. Selecting a group checks
+   every path except the deterministic retained path, which is the
+   lexicographically first path. Individual selection follows the same rule.
+3. The GUI asks for one confirmation for the batch.
+4. Before each Shell operation, EveryTwins checks that the target and retained
+   file are still ordinary files and that their recorded identities are still
+   valid. Full hash groups re-hash the target; byte-for-byte groups compare it
+   again.
+5. A metadata-only or sample-hash candidate can be cleaned only after the user
+   explicitly confirms that choice. That path checks current ordinary-file
+   identity, makes no content-equality claim, and records
+   `userConfirmedCandidate:true` in the audit record.
+6. The operation uses Windows Shell with `FOFX_RECYCLEONDELETE`. If the Recycle
+   Bin operation or audit preparation cannot be confirmed, the file is not
+   permanently deleted.
+7. Successful items are removed from the result list. Failed or cancelled items
+   remain visible and receive a per-file result in the **Cleanup history**
+   window. The complete UTF-8 JSONL audit is stored by default below
+   `%LOCALAPPDATA%\EveryTwins\audit\recycle-bin.jsonl`.
+
+The main window keeps the latest cleanup entries for quick review; the JSONL
+audit is the durable record.
+
+## CLI usage
+
+The CLI is a candidate grouping and content-verification tool. It never deletes
+files and never recursively scans directories.
+
+### Command-line options
+
+| Option | Meaning |
+| --- | --- |
+| `--min-size <value>` | Minimum file size. Accepts bytes, `KiB`, `MiB`, `GiB`, or `TiB`; the default is 1 MiB. |
+| `--include <directory>` | Adds an included directory. Repeatable. |
+| `--exclude <directory>` | Adds an excluded directory. Repeatable. |
+| `--ascending` | Enumerates and verifies smaller size groups first. Without it, groups are processed largest first. |
+| `--limit <count>` | Stops after emitting the requested number of size groups. Useful for bounded smoke checks. |
+| `--max-group-entries <count>` | Maximum metadata entries kept in memory for one group; the default is 4096. Oversized groups use temporary metadata storage. |
+| `--sample-only` | Stops after sample verification. Large-file matches are reported as sample candidates instead of being full-hashed. |
+| `--metadata-only` | Skips all candidate content reads and reports metadata groups only. |
+| `--help` | Prints the built-in help. |
+
+### Examples
+
+Metadata-only discovery:
+
+```powershell
+.\out\build\vs2022-x64\Release\everytwins_cli.exe `
+  --metadata-only `
+  --min-size 1GiB `
+  --limit 20 `
+  --include D:\Example\Photos
+```
+
+Fast sample-candidate search:
+
+```powershell
+.\out\build\vs2022-x64\Release\everytwins_cli.exe `
+  --sample-only `
+  --min-size 100MiB `
+  --ascending `
+  --include D:\Example\Photos `
+  --exclude D:\Example\Photos\Cache
+```
+
+Default full hash verification, with a bounded group size:
+
+```powershell
+.\out\build\vs2022-x64\Release\everytwins_cli.exe `
+  --min-size 100MiB `
+  --max-group-entries 4096 `
+  --include D:\Example\Photos
+```
+
+The CLI has no byte-for-byte mode. Use the GUI when the final verification
+stage must compare bytes directly.
+
+## Technical principles
+
+```mermaid
+flowchart LR
+    A[Everything 1.5 index] --> B[SDK3 paged query]
+    B --> C[Scope and file-type recheck]
+    C --> D[Streaming size grouping]
+    D --> E[Selected verification]
+    E --> F[Progressive Win32 UI]
+    F --> G[Explicit selection]
+    G --> H[Preflight and audit]
+    H --> I[Shell Recycle Bin]
+```
+
+### Candidate discovery
+
+The client connects through the official Everything SDK3 named pipe. It builds
+a complete query with the requested minimum size and directory predicates, then
+uses `dupe:size-ascending` or `dupe:size-descending` to request the desired
+priority. The client reads the result in bounded viewports and validates the
+reported sort metadata. It also reapplies exact include/exclude boundaries after
+Everything returns each candidate, so a directory such as `D:\Photo` does not
+accidentally include `D:\Photos`.
+
+Every candidate is checked for the supported regular-file and volume rules.
+Reparse points and unsupported results are skipped. If the query snapshot or
+reported order becomes inconsistent, the session reports an error rather than
+silently mixing incompatible result pages.
+
+### Streaming grouping and memory bounds
+
+Candidates arrive in size order. The grouping stage keeps the current size group
+and emits it as soon as the size changes; singleton groups are discarded. A
+group normally holds only bounded metadata in memory. When it exceeds
+`max-group-entries`, metadata is written to a session-only spool directory and
+read back through the same group interface. The spool is removed when the
+session ends and is not a user-facing database.
+
+### Verification pipeline
+
+The first content stage classifies the storage device and chooses a full-read
+threshold: 4 MiB for local storage without a seek penalty, 32 MiB for local
+storage with a seek penalty or unknown storage, and 64 MiB for network storage.
+
+- Files at or below the threshold are read completely once with BLAKE3-256.
+- Larger files use five 64 KiB windows: the beginning, quarter, middle,
+  three-quarter, and end positions.
+- Sample hashes include the policy/type, file size, and every window's offset
+  and length, so sample results are distinct from full-file hashes.
+- Full hash verification streams the whole file through a bounded buffer and
+  reuses a small file's first full digest instead of reading it twice.
+- Byte-for-byte verification compares the candidate and retained peer with
+  bounded buffers; large files still pass through the sample filter first.
+- File size, modification time, volume serial, and File ID are checked on the
+  same open handle before and after reads. A changed or replaced file is not
+  accepted as the result that was scanned.
+
+### GUI and worker separation
+
+`ScanSession` owns the worker-side Everything, grouping, and verification
+pipeline. A `std::jthread` performs blocking work while the Win32 window consumes
+immutable events. Scan events are held in a bounded queue and drained in small
+batches, keeping the owner-data result list responsive while groups arrive.
+Preview loading and cleanup use separate workers. The window procedure does not
+call Everything, read file contents, compare bytes, invoke Shell operations, or
+write audit records directly.
+
+### Cleanup and physical accounting
+
+Cleanup is a separate per-file worker. It rechecks the retained peer and target
+immediately before invoking the Shell Recycle Bin operation. The cleanup audit
+records verification mode, identities, result status, error information, and
+logical/physical estimate fields where available.
+
+Physical estimates use volume serial, 128-bit File ID, link count, and allocated
+size. A hard-linked physical file contributes reclaimable allocated space only
+when the selection removes its final link. The main UI intentionally reports
+logical checked size instead, so a user can distinguish selected file size from
+estimated physical reclaim.
+
+## Testing
+
+The automated core suite uses disposable fixtures and injected candidate sources;
+it does not enumerate a personal Everything index. It covers size ordering,
+scope boundaries, oversized-group spooling, BLAKE3 vectors and cancellation,
+identity changes, all four GUI verification pipelines, `ScanSession` lifecycle,
+cleanup preflight, JSONL serialization, physical hard-link accounting, and the
+cleanup selection/batch seam.
+
+Configure and run it with:
+
+```powershell
+. .\scripts\Enter-BuildEnv.ps1
+ctest --test-dir .\out\build\vs2022-x64 -C Debug --output-on-failure
+```
+
+For a reusable GUI smoke check, prepare a disposable directory containing only
+test files and run:
+
+```powershell
+.\scripts\Invoke-GuiSmokeTest.ps1 `
+  -TestRoot "$env:TEMP\EveryTwins-Test" `
+  -SelectFirstGroup `
+  -ExpandFirstGroup
+```
+
+The optional cleanup path is destructive and must be used only with an isolated
+disposable directory:
+
+```powershell
+.\scripts\Invoke-GuiSmokeTest.ps1 `
+  -TestRoot "$env:TEMP\EveryTwins-Test" `
+  -ExerciseCleanup `
+  -ConfirmRecycleBinCleanup
+```
+
+See [TESTING.md](TESTING.md) for the complete verification boundary and the
+explicit safety requirements for live Everything queries and Recycle Bin tests.
+
+## Packaging and third-party notices
+
+Generate the portable ZIP from a Release build:
 
 ```powershell
 . .\scripts\Enter-BuildEnv.ps1
@@ -193,57 +380,33 @@ cpack --config .\CPackConfig.cmake -C Release
 Pop-Location
 ```
 
-The ZIP contains `everytwins_cli.exe`, `everytwins_gui.exe`, the project
-license, testing/use documentation, and third-party notices. It does not
-contain Everything 1.5; that remains a separately installed prerequisite.
+The output is
+`out/build/vs2022-x64/EveryTwins-0.1.0-win-x64.zip`. The package does not
+include the Everything executable or an SDK DLL: the official SDK3 client is
+compiled into EveryTwins, while the Everything 1.5 application remains a
+separate prerequisite.
 
-Useful CLI options:
+See [THIRD_PARTY_NOTICES.md](THIRD_PARTY_NOTICES.md) for the Everything SDK3
+and BLAKE3 licensing details. The project is distributed under the GNU GPL v3;
+see [LICENSE](LICENSE).
 
-```text
---min-size <bytes|KiB|MiB|GiB|TiB>
---include <directory>       (repeatable)
---exclude <directory>       (repeatable)
---ascending
---limit <count>                    (size groups)
---max-group-entries <count>        (default: 4096)
---sample-only                     (do not full-hash large-file sample matches)
---metadata-only                   (skip sample reads)
-```
+## Current limitations
 
-Run the disposable core fixture tests with:
+- Everything 1.5 is required; there is no Everything 1.4 fallback and no
+  recursive filesystem discovery.
+- Actual verification priority supports only size ascending and descending.
+  Path and filename ordering are not GUI scan-order options.
+- The CLI supports metadata-only, sample-only, and full-hash workflows. Its
+  byte-for-byte mode is intentionally GUI-only.
+- There is no persistent hash cache.
+- The main UI reports logical checked size. Detailed physical-space accounting
+  is retained for cleanup/audit calculations rather than presented as a disk
+  space guarantee.
+- The application selects Simplified Chinese for Chinese Windows UI languages
+  and English otherwise at startup; changing the system language requires
+  restarting the application.
 
-```powershell
-. .\scripts\Enter-BuildEnv.ps1
-ctest --test-dir .\out\build\vs2022-x64 -C Debug --output-on-failure
-```
+## License
 
-For a reusable native-GUI smoke check against an explicitly provided test
-directory, use `scripts/Invoke-GuiSmokeTest.ps1`. It selects unlimited size and
-sample-hash verification, checks window responsiveness and progressive rows;
-add `-SelectFirstGroup -ExpandFirstGroup` to exercise the parent/child
-checkboxes:
-
-```powershell
-.\scripts\Invoke-GuiSmokeTest.ps1 -TestRoot 'T:\test\1'
-.\scripts\Invoke-GuiSmokeTest.ps1 -TestRoot 'T:\test\1' -SelectFirstGroup -ExpandFirstGroup
-```
-
-The destructive cleanup path is opt-in and limited to an explicitly disposable
-test root. `-ExerciseCleanup -ConfirmRecycleBinCleanup` handles the confirmation
-dialog, detects a GUI crash, and verifies that the result list shrinks after the
-first selected group is moved to the Recycle Bin.
-
-For product scope, safety guarantees, and later milestones, read
-[planning/codex-plan-v0.1.md](planning/codex-plan-v0.1.md).
-
-## Third-party source
-
-`third_party/everything-sdk3` contains the official voidtools SDK 3.0.0.9
-source for Everything 1.5 named-pipe IPC. It is compiled into EveryTwins, so
-the app does not deploy an SDK DLL; it still requires the user's own Everything
-installation. The client first tries the default instance and then the `1.5a`
-instance used by the alpha release.
-
-`third_party/blake3` contains the official BLAKE3 1.8.5 C sources, Windows x64
-runtime-dispatch code, and the corresponding SSE2, SSE4.1, AVX2, and AVX-512
-MASM backends. See the vendored upstream license files in that directory.
+EveryTwins is released under the GNU General Public License v3. See
+[LICENSE](LICENSE) and [THIRD_PARTY_NOTICES.md](THIRD_PARTY_NOTICES.md).

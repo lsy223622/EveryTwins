@@ -6,9 +6,9 @@
 
 namespace everytwins {
 
-// TextId is the stable contract shared by every locale.  The actual copy is
-// kept in one locale source file so adding another language does not require
-// touching UI, CLI, or verification logic.
+// TextId is the stable contract shared by every locale. Each catalog maps the
+// same IDs, so adding another language does not require touching UI, CLI, or
+// verification logic.
 enum class TextId {
     AppTitle,
     Unknown,
@@ -381,9 +381,8 @@ enum class TextId {
     CliLimitStopped,
 };
 
-// Current phase intentionally exposes only the Chinese catalog.  The next
-// locale can implement the same TextId mapping without changing callers.
 [[nodiscard]] const wchar_t* SimplifiedChineseText(TextId id) noexcept;
+[[nodiscard]] const wchar_t* EnglishText(TextId id) noexcept;
 [[nodiscard]] const wchar_t* Text(TextId id) noexcept;
 
 // Replace {0}, {1}, ... in a locale template.  Arguments are views only for

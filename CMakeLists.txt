@@ -73,6 +73,7 @@ add_library(everytwins_core STATIC
     src/core/candidate_scope.cpp
     src/core/full_hasher.cpp
     src/core/localization.cpp
+    src/core/localization_en_us.cpp
     src/core/localization_zh_cn.cpp
     src/core/physical_space.cpp
     src/core/recycle_bin_cleanup.cpp
@@ -150,6 +151,7 @@ install(TARGETS everytwins_cli everytwins_gui
 install(FILES
     LICENSE
     README.md
+    README.zh-CN.md
     TESTING.md
     THIRD_PARTY_NOTICES.md
     DESTINATION .)
