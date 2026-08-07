@@ -257,22 +257,6 @@ ctest --test-dir .\out\build\vs2022-x64 -C Debug --output-on-failure
 
 完整验证边界，以及实时 Everything 查询和回收站测试的明确安全要求，见 [TESTING.md](TESTING.md)。
 
-## 打包与第三方声明
-
-从 Release 构建生成便携 ZIP：
-
-```powershell
-. .\scripts\Enter-BuildEnv.ps1
-.\scripts\Invoke-Build.ps1 -Configuration Release
-Push-Location .\out\build\vs2022-x64
-cpack --config .\CPackConfig.cmake -C Release
-Pop-Location
-```
-
-输出文件是 `out/build/vs2022-x64/EveryTwins-0.1.0-win-x64.zip`。包中不包含 Everything 可执行文件或 SDK DLL：官方 SDK3 客户端会编译进 EveryTwins，而 Everything 1.5 程序仍是单独安装的前置条件。
-
-Everything SDK3 和 BLAKE3 的许可证信息见 [THIRD_PARTY_NOTICES.md](THIRD_PARTY_NOTICES.md)。项目使用 GNU GPL v3，见 [LICENSE](LICENSE)。
-
 ## 当前限制
 
 - 必须使用 Everything 1.5；没有 Everything 1.4 fallback，也不会递归发现文件系统。

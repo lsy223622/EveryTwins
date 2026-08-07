@@ -368,28 +368,6 @@ disposable directory:
 See [TESTING.md](TESTING.md) for the complete verification boundary and the
 explicit safety requirements for live Everything queries and Recycle Bin tests.
 
-## Packaging and third-party notices
-
-Generate the portable ZIP from a Release build:
-
-```powershell
-. .\scripts\Enter-BuildEnv.ps1
-.\scripts\Invoke-Build.ps1 -Configuration Release
-Push-Location .\out\build\vs2022-x64
-cpack --config .\CPackConfig.cmake -C Release
-Pop-Location
-```
-
-The output is
-`out/build/vs2022-x64/EveryTwins-0.1.0-win-x64.zip`. The package does not
-include the Everything executable or an SDK DLL: the official SDK3 client is
-compiled into EveryTwins, while the Everything 1.5 application remains a
-separate prerequisite.
-
-See [THIRD_PARTY_NOTICES.md](THIRD_PARTY_NOTICES.md) for the Everything SDK3
-and BLAKE3 licensing details. The project is distributed under the GNU GPL v3;
-see [LICENSE](LICENSE).
-
 ## Current limitations
 
 - Everything 1.5 is required; there is no Everything 1.4 fallback and no
