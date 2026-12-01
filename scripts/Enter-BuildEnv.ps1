@@ -12,7 +12,7 @@ if (-not (Test-Path -LiteralPath $vswhere)) {
 }
 
 $installationPath = & $vswhere -latest `
-    -products Microsoft.VisualStudio.Product.BuildTools `
+    -products * `
     -requires Microsoft.VisualStudio.Component.VC.Tools.x86.x64 `
     -property installationPath
 

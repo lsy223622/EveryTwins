@@ -8,9 +8,15 @@ if(NOT WIN32)
     message(FATAL_ERROR "EveryTwins is a Windows-only application.")
 endif()
 
-if(MSVC AND CMAKE_SIZEOF_VOID_P EQUAL 8)
-    enable_language(ASM_MASM)
+if(NOT MSVC)
+    message(FATAL_ERROR "EveryTwins currently targets the Microsoft C++ toolchain.")
 endif()
+
+if(NOT CMAKE_SIZEOF_VOID_P EQUAL 8)
+    message(FATAL_ERROR "EveryTwins currently targets 64-bit Windows (x64).")
+endif()
+
+enable_language(ASM_MASM)
 
 set(CMAKE_CXX_STANDARD 20)
 set(CMAKE_CXX_STANDARD_REQUIRED ON)
@@ -99,7 +105,9 @@ target_compile_definitions(everytwins_core PUBLIC
     NOMINMAX
 )
 
-target_link_libraries(everytwins_core PUBLIC everytwins_blake3 user32 shell32 ole32)
+target_link_libraries(everytwins_core
+    PUBLIC user32 shell32 ole32
+    PRIVATE everytwins_blake3)
 
 if(MSVC)
     # SDK3 is vendored upstream C code. Keep its diagnostics separate so that
@@ -114,10 +122,11 @@ endif()
 
 add_executable(everytwins_cli
     src/cli/main.cpp
+    src/cli/everytwins_cli.manifest
 )
 
 target_link_libraries(everytwins_cli PRIVATE everytwins_core)
-target_compile_options(everytwins_cli PRIVATE /EHsc /utf-8)
+target_compile_options(everytwins_cli PRIVATE /W4 /wd4201 /permissive- /EHsc /utf-8)
 
 add_executable(everytwins_gui WIN32
     src/gui/main.cpp
@@ -127,7 +136,7 @@ add_executable(everytwins_gui WIN32
 )
 
 target_link_libraries(everytwins_gui PRIVATE everytwins_core comctl32 shell32 uxtheme)
-target_compile_options(everytwins_gui PRIVATE /EHsc /utf-8)
+target_compile_options(everytwins_gui PRIVATE /W4 /wd4201 /permissive- /EHsc /utf-8)
 # Let MSVC embed manifest resource #1. CMake maps the manifest source above
 # to AdditionalManifestFiles, so this Common Controls v6 dependency is merged
 # with the generated execution-level manifest instead of being overwritten.
@@ -138,7 +147,7 @@ if(BUILD_TESTING)
     )
 
     target_link_libraries(everytwins_core_tests PRIVATE everytwins_core)
-    target_compile_options(everytwins_core_tests PRIVATE /EHsc /utf-8)
+    target_compile_options(everytwins_core_tests PRIVATE /W4 /wd4201 /permissive- /EHsc /utf-8)
 
     add_test(NAME everytwins_core_tests COMMAND everytwins_core_tests)
 endif()
