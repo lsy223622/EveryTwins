@@ -3,6 +3,7 @@
 #include "everytwins/cleanup_batch.h"
 #include "everytwins/everything_client.h"
 #include "everytwins/full_hasher.h"
+#include "everytwins/localization.h"
 #include "everytwins/physical_space.h"
 #include "everytwins/recycle_bin_cleanup.h"
 #include "everytwins/sample_hasher.h"
@@ -1762,6 +1763,314 @@ void TestScanSessionFixtureLargeFileVerificationPipelines() {
         "large strict mode did not publish a byte-confirmed group");
 }
 
+void TestFormatTextNoCascadingPlaceholder() {
+    const std::wstring formatted = everytwins::FormatText(
+        everytwins::TextId::CoreEverythingConfigureFailedTemplate,
+        {L"C:\\folder\\{1}\\item", L"ERR_OK"});
+    Require(
+        formatted.find(L"C:\\folder\\{1}\\item") != std::wstring::npos,
+        "FormatText re-substituted a placeholder token inside an earlier argument");
+}
+
+void TestNonAsciiCaseInsensitiveFileNamePartition() {
+    TemporaryFixture fixture;
+    const std::filesystem::path first_path = fixture.root() / L"Caf\u00e9.bin";
+    const std::filesystem::path second_path = fixture.root() / L"CAF\u00c9.bin";
+    // Note: NTFS in one directory treats Café.bin and CAFÉ.bin as the same entry,
+    // so place them in separate subdirectories.
+    const std::filesystem::path dir_a = fixture.root() / L"a";
+    const std::filesystem::path dir_b = fixture.root() / L"b";
+    std::filesystem::create_directory(dir_a);
+    std::filesystem::create_directory(dir_b);
+    const std::filesystem::path file_a = dir_a / first_path.filename();
+    const std::filesystem::path file_b = dir_b / second_path.filename();
+    {
+        std::ofstream out_a(file_a, std::ios::binary);
+        std::ofstream out_b(file_b, std::ios::binary);
+        const std::string payload(128U, 'Z');
+        out_a.write(payload.data(), static_cast<std::streamsize>(payload.size()));
+        out_b.write(payload.data(), static_cast<std::streamsize>(payload.size()));
+    }
+
+    const auto make_meta = [](const std::filesystem::path& path, const std::size_t seq) {
+        everytwins::FileMetadata meta{};
+        meta.path = path;
+        meta.size = 128U;
+        WIN32_FILE_ATTRIBUTE_DATA data{};
+        Require(::GetFileAttributesExW(path.c_str(), GetFileExInfoStandard, &data) != FALSE, "GetFileAttributesExW failed");
+        meta.modified_time = data.ftLastWriteTime;
+        meta.attributes = data.dwFileAttributes;
+        meta.query_sequence = seq;
+        return meta;
+    };
+
+    std::vector<everytwins::FileMetadata> candidates = {
+        make_meta(file_a, 0U),
+        make_meta(file_b, 1U),
+    };
+
+    SessionEventCollector collector;
+    everytwins::ScanOptions options{};
+    options.temporary_storage_base_directory = fixture.root();
+    options.verification_mode = everytwins::VerificationMode::MetadataOnly;
+    options.require_matching_file_names = true;
+
+    everytwins::ScanSession session(
+        std::move(options),
+        [&collector](const everytwins::ScanEvent& event) { collector.Record(event); },
+        [&candidates](
+            const everytwins::QueryOptions&,
+            const everytwins::CandidateCallback& on_candidate,
+            const std::stop_token,
+            everytwins::QueryStatistics& stats,
+            everytwins::EverythingError&) {
+            for (const auto& candidate : candidates) {
+                ++stats.emitted_candidate_count;
+                if (!on_candidate(candidate)) {
+                    break;
+                }
+            }
+            return true;
+        });
+
+    Require(session.Start(), "ScanSession::Start failed");
+    collector.WaitForState(everytwins::ScanState::Completed, "non-ASCII filename scan did not complete");
+    Require(
+        session.statistics().metadata_candidate_groups == 1U,
+        "non-ASCII case-insensitive filenames were not grouped together");
+}
+
+void TestRecycleBinPreflightRejectsCaseVariantSamePath() {
+    TemporaryFixture fixture;
+    const std::filesystem::path target = fixture.root() / L"KeepMe.bin";
+    {
+        std::ofstream out(target, std::ios::binary);
+        out << "same-file";
+    }
+    everytwins::FileMetadata meta{};
+    meta.path = target;
+    meta.size = 9U;
+    WIN32_FILE_ATTRIBUTE_DATA data{};
+    Require(::GetFileAttributesExW(target.c_str(), GetFileExInfoStandard, &data) != FALSE, "GetFileAttributesExW failed");
+    meta.modified_time = data.ftLastWriteTime;
+    meta.attributes = data.dwFileAttributes;
+
+    std::wstring upper = target.native();
+    for (wchar_t& ch : upper) {
+        if (ch >= L'a' && ch <= L'z') {
+            ch = static_cast<wchar_t>(ch - L'a' + L'A');
+        }
+    }
+    everytwins::FileMetadata retained = meta;
+    retained.path = std::filesystem::path(upper);
+
+    everytwins::RecycleBinCleanupItem item{};
+    item.file = meta;
+    item.retained_file = retained;
+    item.verification = everytwins::DuplicateVerification::SameSizeCandidate;
+    item.user_confirmed_candidate = true;
+
+    const everytwins::RecycleBinCleanupResult preflight = everytwins::PreflightRecycleBinCleanup(item);
+    Require(
+        preflight.status == everytwins::RecycleBinCleanupStatus::InvalidRequest,
+        "PreflightRecycleBinCleanup did not reject case-variant retained/target path");
+}
+
+void TestCleanupBatchPreCancelledStopToken() {
+    everytwins::CleanupBatchWorkItem item{};
+    item.group_id = 1U;
+    item.target_index = 0U;
+    item.path = L"C:\\nonexistent\\a.bin";
+    item.logical_size = 10U;
+
+    std::stop_source stop_source;
+    stop_source.request_stop();
+
+    std::size_t executor_calls = 0U;
+    std::size_t event_calls = 0U;
+    bool saw_completed = false;
+    everytwins::RunCleanupBatch(
+        {item},
+        L"test-session",
+        10U,
+        [&](const everytwins::CleanupBatchWorkItem&, const everytwins::RecycleBinAuditContext&, std::stop_token) {
+            ++executor_calls;
+            return everytwins::RecycleBinCleanupResult{};
+        },
+        [&](const everytwins::CleanupBatchEvent& event) {
+            ++event_calls;
+            if (event.completed) {
+                saw_completed = true;
+            }
+        },
+        stop_source.get_token());
+
+    Require(
+        executor_calls == 0U && event_calls == 1U && saw_completed,
+        "pre-cancelled stop_token should skip executor and emit only the completion event");
+}
+
+void TestByteForByteBrokenRepresentativeDoesNotPoisonBucket() {
+    TemporaryFixture fixture;
+    const std::filesystem::path missing_first = fixture.root() / L"a_missing.bin";
+    const std::filesystem::path valid_second = fixture.root() / L"b_valid.bin";
+    const std::filesystem::path valid_third = fixture.root() / L"c_valid.bin";
+    {
+        std::ofstream out2(valid_second, std::ios::binary);
+        std::ofstream out3(valid_third, std::ios::binary);
+        const std::string payload(256U, 'Q');
+        out2.write(payload.data(), static_cast<std::streamsize>(payload.size()));
+        out3.write(payload.data(), static_cast<std::streamsize>(payload.size()));
+    }
+
+    const auto make_meta = [](const std::filesystem::path& path, const FILETIME& mtime, const std::size_t seq) {
+        everytwins::FileMetadata meta{};
+        meta.path = path;
+        meta.size = 256U;
+        meta.modified_time = mtime;
+        meta.attributes = FILE_ATTRIBUTE_ARCHIVE;
+        meta.query_sequence = seq;
+        return meta;
+    };
+
+    WIN32_FILE_ATTRIBUTE_DATA data{};
+    Require(::GetFileAttributesExW(valid_second.c_str(), GetFileExInfoStandard, &data) != FALSE, "GetFileAttributesExW failed");
+
+    std::vector<everytwins::FileMetadata> candidates = {
+        make_meta(missing_first, data.ftLastWriteTime, 0U),
+        make_meta(valid_second, data.ftLastWriteTime, 1U),
+        make_meta(valid_third, data.ftLastWriteTime, 2U),
+    };
+
+    SessionEventCollector collector;
+    everytwins::ScanOptions options{};
+    options.temporary_storage_base_directory = fixture.root();
+    options.verification_mode = everytwins::VerificationMode::ByteForByte;
+
+    std::shared_ptr<const everytwins::DuplicateGroup> confirmed_group;
+    std::vector<std::filesystem::path> error_paths;
+    everytwins::ScanSession session(
+        std::move(options),
+        [&](const everytwins::ScanEvent& event) {
+            if (event.kind == everytwins::ScanEventKind::DuplicateConfirmed && event.duplicate_group) {
+                confirmed_group = event.duplicate_group;
+            } else if (event.kind == everytwins::ScanEventKind::FileError) {
+                error_paths.push_back(event.file_path);
+            }
+            collector.Record(event);
+        },
+        [&](
+            const everytwins::QueryOptions&,
+            const everytwins::CandidateCallback& on_candidate,
+            const std::stop_token,
+            everytwins::QueryStatistics& stats,
+            everytwins::EverythingError&) {
+            for (const auto& candidate : candidates) {
+                ++stats.emitted_candidate_count;
+                if (!on_candidate(candidate)) {
+                    break;
+                }
+            }
+            return true;
+        });
+
+    Require(session.Start(), "ScanSession::Start failed");
+    collector.WaitForState(everytwins::ScanState::Completed, "broken representative scan did not complete");
+    Require(
+        confirmed_group && confirmed_group->files.size() == 2U,
+        "broken representative prevented remaining identical files from being confirmed");
+    Require(
+        error_paths.size() == 1U && error_paths.front() == missing_first,
+        "FileError was not attributed to the missing representative file");
+}
+
+void TestLongPathHashingAndComparison() {
+    TemporaryFixture fixture;
+    std::filesystem::path deep_dir = fixture.root();
+    for (int i = 0; i < 12; ++i) {
+        deep_dir /= L"subdir_long_segment_1234567890";
+        const std::wstring ext = L"\\\\?\\" + deep_dir.native();
+        if (::CreateDirectoryW(ext.c_str(), nullptr) == FALSE) {
+            const DWORD err = ::GetLastError();
+            Require(err == ERROR_ALREADY_EXISTS, "CreateDirectoryW failed for long path fixture");
+        }
+    }
+    const std::filesystem::path file_a = deep_dir / L"alpha_long_file.bin";
+    const std::filesystem::path file_b = deep_dir / L"beta_long_file.bin";
+    Require(file_a.native().size() > 260U, "test path did not exceed MAX_PATH");
+
+    const std::wstring ext_a = L"\\\\?\\" + file_a.native();
+    const std::wstring ext_b = L"\\\\?\\" + file_b.native();
+    const auto write_long = [](const std::wstring& ext_path) {
+        const HANDLE h = ::CreateFileW(
+            ext_path.c_str(),
+            GENERIC_WRITE,
+            0U,
+            nullptr,
+            CREATE_ALWAYS,
+            FILE_ATTRIBUTE_NORMAL,
+            nullptr);
+        Require(h != INVALID_HANDLE_VALUE, "CreateFileW write failed on long path");
+        const std::string data(512U, 'L');
+        DWORD written{};
+        const BOOL ok = ::WriteFile(h, data.data(), static_cast<DWORD>(data.size()), &written, nullptr);
+        ::CloseHandle(h);
+        Require(ok != FALSE && written == data.size(), "WriteFile failed on long path");
+    };
+    write_long(ext_a);
+    write_long(ext_b);
+
+    WIN32_FILE_ATTRIBUTE_DATA attr_a{};
+    WIN32_FILE_ATTRIBUTE_DATA attr_b{};
+    Require(::GetFileAttributesExW(ext_a.c_str(), GetFileExInfoStandard, &attr_a) != FALSE, "GetFileAttributesExW failed");
+    Require(::GetFileAttributesExW(ext_b.c_str(), GetFileExInfoStandard, &attr_b) != FALSE, "GetFileAttributesExW failed");
+
+    everytwins::FileMetadata meta_a{file_a, 512U, attr_a.ftLastWriteTime, attr_a.dwFileAttributes, 0U};
+    everytwins::FileMetadata meta_b{file_b, 512U, attr_b.ftLastWriteTime, attr_b.dwFileAttributes, 1U};
+
+    const everytwins::FullHashResult hash_a = everytwins::FullFileHasher{}.Hash(meta_a);
+    Require(hash_a.Succeeded(), "FullFileHasher failed on >260 char path");
+
+    const everytwins::ByteComparisonResult cmp = everytwins::ByteComparator{}.Compare(meta_a, meta_b);
+    Require(cmp.Succeeded() && cmp.contents_equal, "ByteComparator failed on >260 char path");
+}
+
+void TestCandidateScopeIgnoresEmptyPaths() {
+    everytwins::QueryOptions options{};
+    options.include_paths = {L""};
+    options.exclude_paths = {L""};
+    const everytwins::CandidateScope scope(options);
+    Require(scope.IsInScope(L"C:\\Photos\\a.jpg"), "empty include/exclude path broke CandidateScope");
+}
+
+void TestGroupingPushFailureResetsGroup() {
+    everytwins::GroupingOptions options{};
+    options.scan_order = everytwins::ScanOrder::SizeDescending;
+    everytwins::SizeCandidateGroupBuilder builder(options);
+    everytwins::GroupingStatistics stats{};
+    everytwins::GroupingError error{};
+
+    std::vector<ObservedGroup> emitted;
+    const auto on_group = [&emitted](const everytwins::SizeCandidateGroup& group) {
+        emitted.push_back(ObserveGroup(group));
+        return true;
+    };
+
+    Require(
+        builder.Push(MakeCandidate(100U, L"C:\\a.bin", 0U), on_group, stats, error) ==
+            everytwins::GroupingOutcome::Continue,
+        "first push failed");
+    Require(
+        builder.Push(MakeCandidate(200U, L"C:\\b.bin", 1U), on_group, stats, error) ==
+            everytwins::GroupingOutcome::Failed,
+        "expected InputOrderViolation");
+    RequireErrorCode(error.code, everytwins::GroupingErrorCode::InputOrderViolation, "wrong error code");
+    Require(
+        builder.Finish(on_group, stats, error) == everytwins::GroupingOutcome::Continue,
+        "Finish after failed Push failed");
+    Require(emitted.empty(), "Finish emitted a partial group after Push failure");
+}
+
 } // namespace
 
 int main() {
@@ -1769,7 +2078,7 @@ int main() {
         const char* name;
         void (*run)();
     };
-    constexpr std::array<TestCase, 26U> tests = {{
+    constexpr std::array<TestCase, 34U> tests = {{
         {"descending grouping", &TestDescendingGrouping},
         {"ascending grouping", &TestAscendingGrouping},
         {"input order violation", &TestInputOrderViolation},
@@ -1796,6 +2105,14 @@ int main() {
         {"scan session fixture cancellation", &TestScanSessionFixtureCancellation},
         {"scan session small-file verification modes", &TestScanSessionFixtureSmallFileVerificationModes},
         {"scan session large-file verification pipelines", &TestScanSessionFixtureLargeFileVerificationPipelines},
+        {"FormatText no cascading placeholder", &TestFormatTextNoCascadingPlaceholder},
+        {"non-ASCII case-insensitive filename partition", &TestNonAsciiCaseInsensitiveFileNamePartition},
+        {"recycle-bin preflight rejects case-variant same path", &TestRecycleBinPreflightRejectsCaseVariantSamePath},
+        {"cleanup batch pre-cancelled stop token", &TestCleanupBatchPreCancelledStopToken},
+        {"byte-for-byte broken representative does not poison bucket", &TestByteForByteBrokenRepresentativeDoesNotPoisonBucket},
+        {"long path hashing and comparison", &TestLongPathHashingAndComparison},
+        {"candidate scope ignores empty paths", &TestCandidateScopeIgnoresEmptyPaths},
+        {"grouping push failure resets group", &TestGroupingPushFailureResetsGroup},
     }};
 
     std::size_t failures{};

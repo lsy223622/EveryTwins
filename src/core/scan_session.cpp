@@ -5,10 +5,10 @@
 #include "everytwins/sample_hasher.h"
 #include "everytwins/size_candidate_group.h"
 #include "everytwins/storage_class.h"
+#include "win32_internal.h"
 
 #include <algorithm>
 #include <chrono>
-#include <cwctype>
 #include <limits>
 #include <map>
 #include <optional>
@@ -34,11 +34,6 @@ struct DirectByteBucket final {
     std::vector<FileMetadata> files{};
     std::vector<FileIdentity> verified_identities{};
 };
-
-std::uint64_t SaturatingAdd(const std::uint64_t left, const std::uint64_t right) {
-    const std::uint64_t maximum = (std::numeric_limits<std::uint64_t>::max)();
-    return right > maximum - left ? maximum : left + right;
-}
 
 std::uint64_t SaturatingMultiply(const std::uint64_t left, const std::uint64_t right) {
     if (left == 0U || right == 0U) {
@@ -70,11 +65,7 @@ std::wstring DescribeByteComparisonFailure(const ByteComparisonResult& result) {
 }
 
 std::wstring FileNameKey(const FileMetadata& candidate) {
-    std::wstring key = candidate.path.filename().native();
-    std::transform(key.begin(), key.end(), key.begin(), [](const wchar_t character) {
-        return static_cast<wchar_t>(std::towlower(static_cast<wint_t>(character)));
-    });
-    return key;
+    return detail::LowercaseInvariant(candidate.path.filename().native());
 }
 
 std::wstring BucketKey(
@@ -104,8 +95,9 @@ std::wstring BucketKey(
                next == ScanState::Completed || next == ScanState::Cancelled ||
                next == ScanState::Failed;
     case ScanState::Paused:
-        return next == ScanState::Scanning || next == ScanState::Cancelling ||
-               next == ScanState::Cancelled || next == ScanState::Failed;
+        return next == ScanState::Discovering || next == ScanState::Scanning ||
+               next == ScanState::Cancelling || next == ScanState::Cancelled ||
+               next == ScanState::Failed;
     case ScanState::Cancelling:
         return next == ScanState::Cancelled;
     case ScanState::Completed:
@@ -145,14 +137,25 @@ bool ScanSession::Start() {
         QueueEventLocked(ScanEventKind::StateChanged, state_message_);
     }
     DispatchEvents();
+    bool cancel_immediately = false;
     {
         std::scoped_lock lock(mutex_);
-        worker_ = std::jthread([this](const std::stop_token stop_token) {
-            Run(stop_token);
-        });
         if (state_ == ScanState::Cancelling) {
-            worker_.request_stop();
+            state_ = ScanState::Cancelled;
+            state_message_ = Text(TextId::CoreScanStopped);
+            QueueEventLocked(ScanEventKind::Completed, state_message_);
+            cancel_immediately = true;
+        } else {
+            worker_ = std::jthread([this](const std::stop_token stop_token) {
+                Run(stop_token);
+            });
+            if (state_ == ScanState::Cancelling) {
+                worker_.request_stop();
+            }
         }
+    }
+    if (cancel_immediately) {
+        DispatchEvents();
     }
     return true;
 }
@@ -173,8 +176,12 @@ void ScanSession::Resume() {
         }
         pause_requested_ = false;
         if (state_ == ScanState::Paused) {
-            state_ = ScanState::Scanning;
-            state_message_ = Text(TextId::CoreScanVerifying);
+            state_ = state_before_pause_ == ScanState::Discovering
+                ? ScanState::Discovering
+                : ScanState::Scanning;
+            state_message_ = state_ == ScanState::Discovering
+                ? Text(TextId::CoreScanDiscovering)
+                : Text(TextId::CoreScanVerifying);
             QueueEventLocked(ScanEventKind::StateChanged, state_message_);
             publish_resumed = true;
         }
@@ -221,6 +228,14 @@ ScanStatistics ScanSession::statistics() const {
 }
 
 void ScanSession::Run(const std::stop_token stop_token) {
+    if (stop_token.stop_requested()) {
+        SetState(
+            ScanState::Cancelled,
+            Text(TextId::CoreScanStopped),
+            ScanEventKind::Completed);
+        return;
+    }
+
     GroupingError grouping_error{};
     const auto temporary_storage = SessionTemporaryStorage::Create(
         options_.temporary_storage_base_directory,
@@ -400,10 +415,10 @@ bool ScanSession::ProcessSizeGroup(
             const std::uint64_t file_count = static_cast<std::uint64_t>(duplicate_group->files.size());
             UpdateStatistics([&](ScanStatistics& statistics) {
                 ++statistics.confirmed_duplicate_groups;
-                statistics.confirmed_duplicate_files = SaturatingAdd(
+                statistics.confirmed_duplicate_files = detail::SaturatingAdd(
                     statistics.confirmed_duplicate_files,
                     file_count);
-                statistics.logical_duplicate_bytes = SaturatingAdd(
+                statistics.logical_duplicate_bytes = detail::SaturatingAdd(
                     statistics.logical_duplicate_bytes,
                     SaturatingMultiply(duplicate_group->file_size, file_count));
             });
@@ -433,7 +448,7 @@ bool ScanSession::ProcessSizeGroup(
             const std::uint64_t count = static_cast<std::uint64_t>(candidates.size());
             UpdateStatistics([&](ScanStatistics& statistics) {
                 ++statistics.metadata_candidate_groups;
-                statistics.metadata_candidate_files = SaturatingAdd(statistics.metadata_candidate_files, count);
+                statistics.metadata_candidate_files = detail::SaturatingAdd(statistics.metadata_candidate_files, count);
             });
             publish_group(std::move(candidates), {}, DuplicateVerification::SameSizeCandidate, {}, false);
         }
@@ -485,7 +500,7 @@ bool ScanSession::ProcessSizeGroup(
             return std::nullopt;
         }
         UpdateStatistics([&](ScanStatistics& statistics) {
-            statistics.byte_comparison_bytes = SaturatingAdd(
+            statistics.byte_comparison_bytes = detail::SaturatingAdd(
                 statistics.byte_comparison_bytes,
                 comparison.bytes_compared);
         });
@@ -493,11 +508,15 @@ bool ScanSession::ProcessSizeGroup(
             UpdateStatistics([](ScanStatistics& statistics) {
                 ++statistics.byte_comparison_failures;
             });
+            const std::filesystem::path& error_path =
+                comparison.failed_side == ByteComparisonFailedSide::First
+                    ? first.path
+                    : second.path;
             Publish(
                 ScanEventKind::FileError,
                 DescribeByteComparisonFailure(comparison),
                 {},
-                second.path);
+                error_path);
         }
         return comparison;
     };
@@ -513,16 +532,17 @@ bool ScanSession::ProcessSizeGroup(
                 statistics.current_file_bytes_read = 0U;
                 statistics.current_file_total_bytes = candidate.size;
             });
-            const std::uint64_t full_read_threshold = StorageClassifier::FullReadThreshold(
-                StorageClassifier::Classify(candidate.path));
-            if (options_.verification_mode == VerificationMode::ByteForByte &&
-                candidate.size <= full_read_threshold) {
-                direct_byte_buckets[BucketKey(
-                    L"",
-                    candidate,
-                    options_.require_matching_file_names)]
-                    .push_back(candidate);
-                return true;
+            if (options_.verification_mode == VerificationMode::ByteForByte) {
+                const std::uint64_t full_read_threshold = StorageClassifier::FullReadThreshold(
+                    StorageClassifier::Classify(candidate.path));
+                if (candidate.size <= full_read_threshold) {
+                    direct_byte_buckets[BucketKey(
+                        L"",
+                        candidate,
+                        options_.require_matching_file_names)]
+                        .push_back(candidate);
+                    return true;
+                }
             }
             const SampleHashResult sample = sample_hasher.Hash(candidate, stop_token);
             if (stop_token.stop_requested()) {
@@ -537,7 +557,7 @@ bool ScanSession::ProcessSizeGroup(
             }
             UpdateStatistics([&](ScanStatistics& statistics) {
                 ++statistics.sample_files_hashed;
-                statistics.sample_bytes_read = SaturatingAdd(statistics.sample_bytes_read, sample.bytes_read);
+                statistics.sample_bytes_read = detail::SaturatingAdd(statistics.sample_bytes_read, sample.bytes_read);
                 statistics.current_file_bytes_read = sample.bytes_read;
             });
             sample_buckets[BucketKey(
@@ -563,7 +583,8 @@ bool ScanSession::ProcessSizeGroup(
             for (const FileMetadata& candidate : direct_candidates) {
                 bool candidate_failed{};
                 bool candidate_matched{};
-                for (auto& byte_equal_candidates : byte_equal_buckets) {
+                for (std::size_t bucket_index = 0U; bucket_index < byte_equal_buckets.size();) {
+                    auto& byte_equal_candidates = byte_equal_buckets[bucket_index];
                     const FileMetadata& representative = byte_equal_candidates.files.front();
                     const std::optional<ByteComparisonResult> comparison = compare_candidates(
                         representative,
@@ -574,6 +595,18 @@ bool ScanSession::ProcessSizeGroup(
                         return false;
                     }
                     if (!comparison->Succeeded()) {
+                        if (comparison->failed_side == ByteComparisonFailedSide::First) {
+                            byte_equal_candidates.files.erase(byte_equal_candidates.files.begin());
+                            if (!byte_equal_candidates.verified_identities.empty()) {
+                                byte_equal_candidates.verified_identities.erase(
+                                    byte_equal_candidates.verified_identities.begin());
+                            }
+                            if (byte_equal_candidates.files.empty()) {
+                                byte_equal_buckets.erase(
+                                    byte_equal_buckets.begin() + static_cast<std::ptrdiff_t>(bucket_index));
+                            }
+                            continue;
+                        }
                         candidate_failed = true;
                         break;
                     }
@@ -591,6 +624,7 @@ bool ScanSession::ProcessSizeGroup(
                         candidate_matched = true;
                         break;
                     }
+                    ++bucket_index;
                 }
                 if (!candidate_failed && !candidate_matched) {
                     byte_equal_buckets.push_back({{candidate}, {}});
@@ -599,7 +633,7 @@ bool ScanSession::ProcessSizeGroup(
             for (auto& byte_equal_candidates : byte_equal_buckets) {
                 if (byte_equal_candidates.files.size() < 2U) {
                     UpdateStatistics([&](ScanStatistics& statistics) {
-                        statistics.byte_comparison_rejected_candidates = SaturatingAdd(
+                        statistics.byte_comparison_rejected_candidates = detail::SaturatingAdd(
                             statistics.byte_comparison_rejected_candidates,
                             static_cast<std::uint64_t>(byte_equal_candidates.files.size()));
                     });
@@ -619,7 +653,7 @@ bool ScanSession::ProcessSizeGroup(
         (void)sample_fingerprint;
         if (sample_candidates.size() < 2U) {
             UpdateStatistics([&](ScanStatistics& statistics) {
-                statistics.sample_rejected_candidates = SaturatingAdd(
+                statistics.sample_rejected_candidates = detail::SaturatingAdd(
                     statistics.sample_rejected_candidates,
                     static_cast<std::uint64_t>(sample_candidates.size()));
             });
@@ -629,7 +663,7 @@ bool ScanSession::ProcessSizeGroup(
         const std::uint64_t sample_count = static_cast<std::uint64_t>(sample_candidates.size());
         UpdateStatistics([&](ScanStatistics& statistics) {
             ++statistics.sample_matched_groups;
-            statistics.sample_matched_candidates = SaturatingAdd(
+            statistics.sample_matched_candidates = detail::SaturatingAdd(
                 statistics.sample_matched_candidates,
                 sample_count);
         });
@@ -667,8 +701,9 @@ bool ScanSession::ProcessSizeGroup(
             for (const SampleCandidate& candidate : sample_candidates) {
                 bool candidate_failed{};
                 bool candidate_matched{};
-                for (auto& byte_equal_candidates : byte_equal_buckets) {
-                    const SampleCandidate& representative = byte_equal_candidates.front();
+                for (std::size_t bucket_index = 0U; bucket_index < byte_equal_buckets.size();) {
+                    auto& byte_equal_candidates = byte_equal_buckets[bucket_index];
+                    SampleCandidate& representative = byte_equal_candidates.front();
                     const std::optional<ByteComparisonResult> comparison = compare_candidates(
                         representative.metadata,
                         &representative.full_identity,
@@ -678,14 +713,26 @@ bool ScanSession::ProcessSizeGroup(
                         return false;
                     }
                     if (!comparison->Succeeded()) {
+                        if (comparison->failed_side == ByteComparisonFailedSide::First) {
+                            byte_equal_candidates.erase(byte_equal_candidates.begin());
+                            if (byte_equal_candidates.empty()) {
+                                byte_equal_buckets.erase(
+                                    byte_equal_buckets.begin() + static_cast<std::ptrdiff_t>(bucket_index));
+                            }
+                            continue;
+                        }
                         candidate_failed = true;
                         break;
                     }
                     if (comparison->contents_equal) {
-                        byte_equal_candidates.push_back(candidate);
+                        representative.full_identity = comparison->first_final_identity;
+                        SampleCandidate matched = candidate;
+                        matched.full_identity = comparison->second_final_identity;
+                        byte_equal_candidates.push_back(std::move(matched));
                         candidate_matched = true;
                         break;
                     }
+                    ++bucket_index;
                 }
                 if (!candidate_failed && !candidate_matched) {
                     byte_equal_buckets.push_back({candidate});
@@ -694,7 +741,7 @@ bool ScanSession::ProcessSizeGroup(
             for (auto& byte_equal_candidates : byte_equal_buckets) {
                 if (byte_equal_candidates.size() < 2U) {
                     UpdateStatistics([&](ScanStatistics& statistics) {
-                        statistics.byte_comparison_rejected_candidates = SaturatingAdd(
+                        statistics.byte_comparison_rejected_candidates = detail::SaturatingAdd(
                             statistics.byte_comparison_rejected_candidates,
                             static_cast<std::uint64_t>(byte_equal_candidates.size()));
                     });
@@ -770,7 +817,7 @@ bool ScanSession::ProcessSizeGroup(
                 full_identity = full_hash.final_identity;
                 UpdateStatistics([&](ScanStatistics& statistics) {
                     ++statistics.full_hash_files_hashed;
-                    statistics.full_hash_bytes_read = SaturatingAdd(
+                    statistics.full_hash_bytes_read = detail::SaturatingAdd(
                         statistics.full_hash_bytes_read,
                         full_hash.bytes_read);
                     statistics.current_file_bytes_read = full_hash.bytes_read;
@@ -786,7 +833,7 @@ bool ScanSession::ProcessSizeGroup(
             (void)full_hash_key;
             if (verified_candidates.size() < 2U) {
                 UpdateStatistics([&](ScanStatistics& statistics) {
-                    statistics.full_hash_rejected_candidates = SaturatingAdd(
+                    statistics.full_hash_rejected_candidates = detail::SaturatingAdd(
                         statistics.full_hash_rejected_candidates,
                         static_cast<std::uint64_t>(verified_candidates.size()));
                 });
@@ -825,6 +872,7 @@ bool ScanSession::WaitForWorkerPermission(const std::stop_token stop_token) {
             return true;
         }
         if (state_ != ScanState::Paused) {
+            state_before_pause_ = state_;
             state_ = ScanState::Paused;
             state_message_ = Text(TextId::CoreScanPaused);
             QueueEventLocked(ScanEventKind::StateChanged, state_message_);

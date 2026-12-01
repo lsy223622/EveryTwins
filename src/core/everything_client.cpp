@@ -1,6 +1,7 @@
 #include "everytwins/everything_client.h"
 #include "everytwins/candidate_scope.h"
 #include "everytwins/localization.h"
+#include "win32_internal.h"
 
 // The official SDK3 source is compiled into this executable. Defining the
 // import macro empty here gives this translation unit ordinary declarations
@@ -88,19 +89,6 @@ void SetError(
     error.message = std::move(message);
 }
 
-bool EqualsOrdinalIgnoreCase(const std::wstring_view left, const std::wstring_view right) {
-    if (left.size() != right.size()) {
-        return false;
-    }
-
-    return CompareStringOrdinal(
-               left.data(),
-               static_cast<int>(left.size()),
-               right.data(),
-               static_cast<int>(right.size()),
-               TRUE) == CSTR_EQUAL;
-}
-
 std::wstring ToSearchDirectoryPath(const std::filesystem::path& input) {
     std::wstring value = input.lexically_normal().native();
     std::replace(value.begin(), value.end(), L'/', L'\\');
@@ -144,7 +132,8 @@ public:
         }
 
         const std::wstring volume_root = candidate.substr(0, 3U);
-        const auto known = supported_volumes_.find(volume_root);
+        const std::wstring volume_key = detail::LowercaseInvariant(volume_root);
+        const auto known = supported_volumes_.find(volume_key);
         if (known != supported_volumes_.end()) {
             return known->second;
         }
@@ -162,12 +151,12 @@ public:
                     file_system_name,
                     static_cast<DWORD>(std::size(file_system_name)))) {
                 const std::wstring_view file_system(file_system_name);
-                is_supported = EqualsOrdinalIgnoreCase(file_system, L"NTFS") ||
-                               EqualsOrdinalIgnoreCase(file_system, L"ReFS");
+                is_supported = detail::EqualsOrdinalIgnoreCase(file_system, L"NTFS") ||
+                               detail::EqualsOrdinalIgnoreCase(file_system, L"ReFS");
             }
         }
 
-        supported_volumes_.emplace(volume_root, is_supported);
+        supported_volumes_.emplace(volume_key, is_supported);
         return is_supported;
     }
 
@@ -176,40 +165,48 @@ private:
     std::unordered_map<std::wstring, bool> supported_volumes_{};
 };
 
-std::optional<std::wstring> ReadResultText(
+bool ReadResultText(
     const EVERYTHING3_RESULT_LIST* result_list,
     const std::size_t index,
-    const DWORD property_id) {
-    std::wstring buffer(kMaximumPathCharacters, L'\0');
+    const DWORD property_id,
+    std::wstring& scratch,
+    std::size_t& out_length) {
+    if (scratch.size() < kMaximumPathCharacters) {
+        scratch.resize(kMaximumPathCharacters);
+    }
     const std::size_t copied = Everything3_GetResultPropertyTextW(
         result_list,
         index,
         property_id,
-        buffer.data(),
-        buffer.size());
+        scratch.data(),
+        scratch.size());
     if (copied == 0U) {
-        return std::nullopt;
+        out_length = 0U;
+        return false;
     }
 
-    const auto terminator = std::find(buffer.begin(), buffer.end(), L'\0');
-    if (terminator == buffer.begin()) {
-        return std::nullopt;
-    }
-    buffer.erase(terminator, buffer.end());
-    return buffer;
+    const std::size_t bound = (std::min)(copied, scratch.size());
+    const wchar_t* begin = scratch.data();
+    const wchar_t* end = begin + bound;
+    const wchar_t* nul = std::find(begin, end, L'\0');
+    out_length = static_cast<std::size_t>(nul - begin);
+    return out_length > 0U;
 }
 
 std::optional<std::filesystem::path> ReadResultPath(
     const EVERYTHING3_RESULT_LIST* result_list,
-    const std::size_t index) {
-    const auto path = ReadResultText(result_list, index, EVERYTHING3_PROPERTY_ID_PATH);
-    const auto name = ReadResultText(result_list, index, EVERYTHING3_PROPERTY_ID_NAME);
-    if (!path.has_value() || !name.has_value() || name->empty()) {
+    const std::size_t index,
+    std::wstring& path_scratch,
+    std::wstring& name_scratch) {
+    std::size_t path_len = 0U;
+    std::size_t name_len = 0U;
+    if (!ReadResultText(result_list, index, EVERYTHING3_PROPERTY_ID_PATH, path_scratch, path_len) ||
+        !ReadResultText(result_list, index, EVERYTHING3_PROPERTY_ID_NAME, name_scratch, name_len)) {
         return std::nullopt;
     }
 
-    std::filesystem::path full_path(*path);
-    full_path /= *name;
+    std::filesystem::path full_path(std::wstring_view(path_scratch.data(), path_len));
+    full_path /= std::wstring_view(name_scratch.data(), name_len);
     return full_path;
 }
 
@@ -363,13 +360,25 @@ bool EverythingClient::Connect(
     }
 
     EverythingCapabilities detected{};
-    detected.version.major = Everything3_GetMajorVersion(connected_client);
-    detected.version.minor = Everything3_GetMinorVersion(connected_client);
-    detected.version.revision = Everything3_GetRevision(connected_client);
-    detected.version.build = Everything3_GetBuildNumber(connected_client);
-    detected.ipc_pipe_version = Everything3_GetIPCPipeVersion(connected_client);
-    const DWORD version_error = Everything3_GetLastError();
-    if (version_error != EVERYTHING3_OK) {
+    const auto read_version_field = [&](auto getter, std::uint32_t& out_value, DWORD& out_error) -> bool {
+        ::SetLastError(EVERYTHING3_OK);
+        out_value = getter(connected_client);
+        if (out_value == 0U) {
+            const DWORD err = Everything3_GetLastError();
+            if (err != EVERYTHING3_OK) {
+                out_error = err;
+                return false;
+            }
+        }
+        return true;
+    };
+
+    DWORD version_error = EVERYTHING3_OK;
+    if (!read_version_field(Everything3_GetMajorVersion, detected.version.major, version_error) ||
+        !read_version_field(Everything3_GetMinorVersion, detected.version.minor, version_error) ||
+        !read_version_field(Everything3_GetRevision, detected.version.revision, version_error) ||
+        !read_version_field(Everything3_GetBuildNumber, detected.version.build, version_error) ||
+        !read_version_field(Everything3_GetIPCPipeVersion, detected.ipc_pipe_version, version_error)) {
         Everything3_DestroyClient(connected_client);
         SetError(error, EverythingErrorCode::IpcUnavailable, version_error, DescribeSdkError(version_error));
         return false;
@@ -387,13 +396,17 @@ bool EverythingClient::Connect(
 
     detected.instance_name = instance_names[connected_instance_index];
     detected.supports_modern_dupe = true;
-    detected.supports_fast_size_sort =
-        Everything3_IsPropertyFastSort(connected_client, EVERYTHING3_PROPERTY_ID_SIZE) != FALSE;
-    const DWORD sort_error = Everything3_GetLastError();
-    if (sort_error != EVERYTHING3_OK) {
-        Everything3_DestroyClient(connected_client);
-        SetError(error, EverythingErrorCode::IpcUnavailable, sort_error, DescribeSdkError(sort_error));
-        return false;
+    ::SetLastError(EVERYTHING3_OK);
+    const EVERYTHING3_BOOL fast_sort =
+        Everything3_IsPropertyFastSort(connected_client, EVERYTHING3_PROPERTY_ID_SIZE);
+    detected.supports_fast_size_sort = fast_sort != FALSE;
+    if (fast_sort == FALSE) {
+        const DWORD sort_error = Everything3_GetLastError();
+        if (sort_error != EVERYTHING3_OK) {
+            Everything3_DestroyClient(connected_client);
+            SetError(error, EverythingErrorCode::IpcUnavailable, sort_error, DescribeSdkError(sort_error));
+            return false;
+        }
     }
     detected.supports_paged_results = true;
 
@@ -464,7 +477,7 @@ bool EverythingClient::EnumerateSizeDuplicateCandidates(
     statistics.search_expression = BuildSearchExpression(options);
     ScopeMatcher scope_matcher(options);
 
-    std::scoped_lock lock(EverythingSdkMutex());
+    std::unique_lock lock(EverythingSdkMutex());
     auto* client = static_cast<EVERYTHING3_CLIENT*>(client_);
     if (client == nullptr) {
         SetError(error, EverythingErrorCode::IpcUnavailable, EVERYTHING3_ERROR_DISCONNECTED, Text(TextId::CoreEverythingDisconnected));
@@ -485,6 +498,10 @@ bool EverythingClient::EnumerateSizeDuplicateCandidates(
             FormatText(TextId::CoreEverythingConfigureFailedTemplate, {configure_failed_step, DescribeSdkError(sdk_error)}));
         return false;
     }
+
+    std::wstring path_scratch(kMaximumPathCharacters, L'\0');
+    std::wstring name_scratch(kMaximumPathCharacters, L'\0');
+    std::vector<FileMetadata> viewport_candidates;
 
     bool first_viewport = true;
     std::size_t expected_result_count{};
@@ -543,6 +560,8 @@ bool EverythingClient::EnumerateSizeDuplicateCandidates(
             return false;
         }
 
+        viewport_candidates.clear();
+        viewport_candidates.reserve(viewport_count);
         for (std::size_t index = 0; index < viewport_count; ++index) {
             if (Everything3_IsFolderResult(result_list, index) != FALSE) {
                 continue;
@@ -553,7 +572,7 @@ bool EverythingClient::EnumerateSizeDuplicateCandidates(
             }
 
             ++statistics.file_result_count;
-            const auto path = ReadResultPath(result_list, index);
+            const auto path = ReadResultPath(result_list, index, path_scratch, name_scratch);
             const std::uint64_t size = Everything3_GetResultSize(result_list, index);
             const std::uint64_t modified = Everything3_GetResultDateModified(result_list, index);
             const DWORD attributes = Everything3_GetResultAttributes(result_list, index);
@@ -582,22 +601,32 @@ bool EverythingClient::EnumerateSizeDuplicateCandidates(
             metadata.modified_time = FileTimeFromUint64(modified);
             metadata.attributes = attributes;
             metadata.query_sequence = next_offset + index;
+            viewport_candidates.push_back(std::move(metadata));
+        }
 
+        Everything3_DestroyResultList(result_list);
+
+        // Release the global SDK mutex before invoking user callbacks so
+        // downstream hashing, byte comparison, or pause waits never block or
+        // deadlock other EverythingClient operations.
+        lock.unlock();
+        for (const FileMetadata& metadata : viewport_candidates) {
             ++statistics.emitted_candidate_count;
             if (!on_candidate(metadata)) {
                 statistics.callback_stopped = true;
-                Everything3_DestroyResultList(result_list);
+                lock.lock();
                 Everything3_DestroySearchState(search_state);
                 error = {};
                 return true;
             }
         }
+        lock.lock();
 
-        Everything3_DestroyResultList(result_list);
         if (next_offset + viewport_count >= expected_result_count) {
             break;
         }
 
+        ::SetLastError(EVERYTHING3_OK);
         if (Everything3_IsResultListChange(client) != FALSE) {
             Everything3_DestroySearchState(search_state);
             SetError(error, EverythingErrorCode::QuerySnapshotChanged, EVERYTHING3_OK, Text(TextId::CoreEverythingSnapshotChanged));

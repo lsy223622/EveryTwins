@@ -418,25 +418,41 @@ GroupingOutcome SizeCandidateGroupBuilder::Push(
 
     if (!has_current_group_) {
         BeginGroup(candidate.size, statistics);
-        return AppendToCurrentGroup(candidate, statistics, error);
+        const GroupingOutcome appended = AppendToCurrentGroup(candidate, statistics, error);
+        if (appended == GroupingOutcome::Failed) {
+            ResetCurrentGroup();
+        }
+        return appended;
     }
 
     if (candidate.size == current_size_) {
-        return AppendToCurrentGroup(candidate, statistics, error);
+        const GroupingOutcome appended = AppendToCurrentGroup(candidate, statistics, error);
+        if (appended == GroupingOutcome::Failed) {
+            ResetCurrentGroup();
+        }
+        return appended;
     }
 
     if (!IsExpectedOrder(candidate.size)) {
+        ResetCurrentGroup();
         SetError(error, GroupingErrorCode::InputOrderViolation, Text(TextId::CoreGroupingInputOrderViolation));
         return GroupingOutcome::Failed;
     }
 
     const GroupingOutcome completed_group = FinalizeCurrentGroup(on_group, statistics, error);
     if (completed_group != GroupingOutcome::Continue) {
+        if (completed_group == GroupingOutcome::Failed) {
+            ResetCurrentGroup();
+        }
         return completed_group;
     }
 
     BeginGroup(candidate.size, statistics);
-    return AppendToCurrentGroup(candidate, statistics, error);
+    const GroupingOutcome appended = AppendToCurrentGroup(candidate, statistics, error);
+    if (appended == GroupingOutcome::Failed) {
+        ResetCurrentGroup();
+    }
+    return appended;
 }
 
 GroupingOutcome SizeCandidateGroupBuilder::Finish(

@@ -22,8 +22,15 @@ enum class ByteComparisonStatus {
     IoError,
 };
 
+enum class ByteComparisonFailedSide {
+    None,
+    First,
+    Second,
+};
+
 struct ByteComparisonResult final {
     ByteComparisonStatus status{ByteComparisonStatus::InvalidOptions};
+    ByteComparisonFailedSide failed_side{ByteComparisonFailedSide::None};
     bool contents_equal{};
     FileIdentity first_initial_identity{};
     FileIdentity first_final_identity{};

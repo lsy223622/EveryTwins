@@ -3,6 +3,7 @@
 
 #include "blake3_context.h"
 #include "file_identity_internal.h"
+#include "win32_internal.h"
 
 #include <algorithm>
 #include <limits>
@@ -53,45 +54,10 @@ void SetFileError(FullHashResult& result, const DWORD error_code, const wchar_t*
         FormatText(message_id, {operation, std::to_wstring(error_code)}));
 }
 
-class ScopedHandle final {
-public:
-    explicit ScopedHandle(const HANDLE handle) noexcept
-        : handle_(handle) {
-    }
-
-    ~ScopedHandle() {
-        if (handle_ != INVALID_HANDLE_VALUE && handle_ != nullptr) {
-            ::CloseHandle(handle_);
-        }
-    }
-
-    ScopedHandle(const ScopedHandle&) = delete;
-    ScopedHandle& operator=(const ScopedHandle&) = delete;
-
-    [[nodiscard]] HANDLE get() const noexcept {
-        return handle_;
-    }
-
-private:
-    HANDLE handle_{};
-};
-
-bool IsSameFileTime(const FILETIME& left, const FILETIME& right) {
-    return left.dwLowDateTime == right.dwLowDateTime &&
-           left.dwHighDateTime == right.dwHighDateTime;
-}
-
 } // namespace
 
 std::wstring FullHashValue::ToHex() const {
-    constexpr wchar_t digits[] = L"0123456789abcdef";
-    std::wstring output;
-    output.reserve(bytes.size() * 2U);
-    for (const std::uint8_t byte : bytes) {
-        output.push_back(digits[(byte >> 4U) & 0x0fU]);
-        output.push_back(digits[byte & 0x0fU]);
-    }
-    return output;
+    return detail::ToHex(bytes);
 }
 
 FullFileHasher::FullFileHasher(FullHashOptions options)
@@ -135,8 +101,9 @@ FullHashResult FullFileHasher::HashInternal(
         return result;
     }
 
+    const std::wstring open_path = detail::ToExtendedLengthPath(path);
     const HANDLE opened_file = ::CreateFileW(
-        path.c_str(),
+        open_path.c_str(),
         GENERIC_READ,
         FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
         nullptr,
@@ -147,10 +114,10 @@ FullHashResult FullFileHasher::HashInternal(
         SetFileError(result, ::GetLastError(), Text(TextId::CoreFullOpenCandidate));
         return result;
     }
-    const ScopedHandle file(opened_file);
+    const detail::ScopedHandle file(opened_file);
 
     DWORD identity_error{};
-    const FileIdentityReadStatus initial_status = ReadFileIdentity(file.get(), result.initial_identity, identity_error);
+    const FileIdentityReadStatus initial_status = ReadFileIdentity(file.Get(), result.initial_identity, identity_error);
     if (initial_status == FileIdentityReadStatus::Unsupported) {
         SetFailure(
             result,
@@ -168,14 +135,17 @@ FullHashResult FullFileHasher::HashInternal(
         return result;
     }
     if (expected_modified_time != nullptr &&
-        !IsSameFileTime(result.initial_identity.modified_time, *expected_modified_time)) {
+        !detail::IsSameFileTime(result.initial_identity.modified_time, *expected_modified_time)) {
         SetFailure(result, FullHashStatus::ChangedDuringScan, ERROR_FILE_INVALID, Text(TextId::CoreFullModifiedBeforeHash));
         return result;
     }
 
     std::vector<std::uint8_t> buffer;
+    const std::size_t buffer_size = static_cast<std::size_t>(std::max<std::uint64_t>(
+        1U,
+        std::min<std::uint64_t>(options_.read_buffer_bytes, result.initial_identity.size)));
     try {
-        buffer.resize(options_.read_buffer_bytes);
+        buffer.resize(buffer_size);
     } catch (...) {
         SetFailure(result, FullHashStatus::IoError, ERROR_NOT_ENOUGH_MEMORY, Text(TextId::CoreFullAllocateBuffer));
         return result;
@@ -196,7 +166,7 @@ FullHashResult FullFileHasher::HashInternal(
         const std::uint64_t remaining = result.initial_identity.size - result.bytes_read;
         const DWORD request = static_cast<DWORD>(std::min<std::uint64_t>(remaining, buffer.size()));
         DWORD bytes_read{};
-        if (!::ReadFile(file.get(), buffer.data(), request, &bytes_read, nullptr)) {
+        if (!::ReadFile(file.Get(), buffer.data(), request, &bytes_read, nullptr)) {
             SetFileError(result, ::GetLastError(), Text(TextId::CoreFullReadCandidate));
             return result;
         }
@@ -214,7 +184,7 @@ FullHashResult FullFileHasher::HashInternal(
     }
 
     DWORD final_identity_error{};
-    const FileIdentityReadStatus final_status = ReadFileIdentity(file.get(), result.final_identity, final_identity_error);
+    const FileIdentityReadStatus final_status = ReadFileIdentity(file.Get(), result.final_identity, final_identity_error);
     if (final_status == FileIdentityReadStatus::Unsupported) {
         SetFailure(
             result,

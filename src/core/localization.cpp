@@ -1,6 +1,8 @@
 #include "everytwins/localization.h"
 
 #include <string>
+#include <string_view>
+#include <vector>
 #include <windows.h>
 
 namespace everytwins {
@@ -22,10 +24,6 @@ enum class TextLanguage {
     return TextLanguage::English;
 }
 
-[[nodiscard]] std::wstring Placeholder(const std::size_t index) {
-    return L"{" + std::to_wstring(index) + L"}";
-}
-
 } // namespace
 
 const wchar_t* Text(const TextId id) noexcept {
@@ -39,14 +37,44 @@ const wchar_t* Text(const TextId id) noexcept {
 std::wstring FormatText(
     const TextId id,
     const std::initializer_list<std::wstring_view> arguments) {
-    std::wstring result(Text(id));
-    std::size_t index = 0U;
-    for (const std::wstring_view argument : arguments) {
-        const std::wstring placeholder = Placeholder(index++);
-        std::size_t position = 0U;
-        while ((position = result.find(placeholder, position)) != std::wstring::npos) {
-            result.replace(position, placeholder.size(), argument);
-            position += argument.size();
+    const std::wstring_view tmpl(Text(id));
+    const std::vector<std::wstring_view> args(arguments.begin(), arguments.end());
+
+    std::wstring result;
+    result.reserve(tmpl.size());
+
+    std::size_t pos = 0U;
+    while (pos < tmpl.size()) {
+        const std::size_t open = tmpl.find(L'{', pos);
+        if (open == std::wstring_view::npos) {
+            result.append(tmpl.substr(pos));
+            break;
+        }
+        result.append(tmpl.substr(pos, open - pos));
+
+        const std::size_t close = tmpl.find(L'}', open + 1U);
+        if (close == std::wstring_view::npos) {
+            result.append(tmpl.substr(open));
+            break;
+        }
+
+        const std::wstring_view index_span = tmpl.substr(open + 1U, close - open - 1U);
+        std::size_t arg_index = 0U;
+        bool valid_index = !index_span.empty();
+        for (const wchar_t ch : index_span) {
+            if (ch < L'0' || ch > L'9') {
+                valid_index = false;
+                break;
+            }
+            arg_index = arg_index * 10U + static_cast<std::size_t>(ch - L'0');
+        }
+
+        if (valid_index && arg_index < args.size()) {
+            result.append(args[arg_index]);
+            pos = close + 1U;
+        } else {
+            result.push_back(L'{');
+            pos = open + 1U;
         }
     }
     return result;

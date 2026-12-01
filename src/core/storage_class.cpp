@@ -1,9 +1,10 @@
 #include "everytwins/storage_class.h"
 
+#include "win32_internal.h"
+
 #include <windows.h>
 #include <winioctl.h>
 
-#include <cwctype>
 #include <map>
 #include <mutex>
 #include <string>
@@ -12,17 +13,25 @@
 namespace everytwins {
 namespace {
 
-std::wstring NormalizeRoot(std::wstring root) {
-    for (wchar_t& character : root) {
-        character = static_cast<wchar_t>(std::towlower(character));
-    }
-    return root;
+std::wstring NormalizeRoot(const std::wstring& root) {
+    return detail::LowercaseInvariant(root);
 }
 
 std::wstring VolumeRootForPath(const std::filesystem::path& path) {
-    std::vector<wchar_t> buffer(32768U);
-    if (::GetVolumePathNameW(path.c_str(), buffer.data(), static_cast<DWORD>(buffer.size()))) {
-        return std::wstring(buffer.data());
+    const std::wstring extended = detail::ToExtendedLengthPath(path);
+    if (extended.size() < MAX_PATH) {
+        wchar_t stack_buffer[MAX_PATH]{};
+        if (::GetVolumePathNameW(extended.c_str(), stack_buffer, MAX_PATH)) {
+            return std::wstring(stack_buffer);
+        }
+    } else {
+        std::vector<wchar_t> buffer(extended.size() + 2U);
+        if (::GetVolumePathNameW(
+                extended.c_str(),
+                buffer.data(),
+                static_cast<DWORD>(buffer.size()))) {
+            return std::wstring(buffer.data());
+        }
     }
     return path.root_path().native();
 }

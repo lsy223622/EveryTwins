@@ -3,6 +3,7 @@
 #include "everytwins/byte_comparator.h"
 #include "everytwins/localization.h"
 #include "file_identity_internal.h"
+#include "win32_internal.h"
 
 #include <ShlObj.h>
 #include <Shellapi.h>
@@ -21,29 +22,6 @@
 
 namespace everytwins {
 namespace {
-
-class UniqueHandle final {
-public:
-    explicit UniqueHandle(const HANDLE handle = INVALID_HANDLE_VALUE) noexcept
-        : handle_(handle) {
-    }
-
-    ~UniqueHandle() {
-        if (handle_ != INVALID_HANDLE_VALUE) {
-            ::CloseHandle(handle_);
-        }
-    }
-
-    UniqueHandle(const UniqueHandle&) = delete;
-    UniqueHandle& operator=(const UniqueHandle&) = delete;
-
-    [[nodiscard]] HANDLE get() const noexcept {
-        return handle_;
-    }
-
-private:
-    HANDLE handle_{INVALID_HANDLE_VALUE};
-};
 
 template <typename Interface>
 class ComPtr final {
@@ -70,33 +48,6 @@ public:
 private:
     Interface* value_{};
 };
-
-class ScopedComInitialization final {
-public:
-    explicit ScopedComInitialization(const DWORD model)
-        : result_(::CoInitializeEx(nullptr, model)) {
-        initialized_ = SUCCEEDED(result_);
-    }
-
-    ~ScopedComInitialization() {
-        if (initialized_) {
-            ::CoUninitialize();
-        }
-    }
-
-    [[nodiscard]] HRESULT result() const noexcept {
-        return result_;
-    }
-
-private:
-    HRESULT result_{E_FAIL};
-    bool initialized_{};
-};
-
-[[nodiscard]] bool IsSameFileTime(const FILETIME& left, const FILETIME& right) noexcept {
-    return left.dwLowDateTime == right.dwLowDateTime &&
-           left.dwHighDateTime == right.dwHighDateTime;
-}
 
 [[nodiscard]] RecycleBinCleanupStatus StatusFromWin32Error(const DWORD error_code) noexcept {
     switch (error_code) {
@@ -136,17 +87,40 @@ void SetFailure(
     result.message = std::move(message);
 }
 
+[[nodiscard]] std::wstring NormalizePathForComparison(const std::filesystem::path& path) {
+    std::wstring normalized = path.lexically_normal().native();
+    for (wchar_t& ch : normalized) {
+        if (ch == L'/') {
+            ch = L'\\';
+        }
+    }
+    if (normalized.rfind(L"\\\\?\\", 0U) == 0U && normalized.rfind(L"\\\\?\\UNC\\", 0U) != 0U) {
+        normalized.erase(0U, 4U);
+    }
+    while (normalized.size() > 3U && normalized.back() == L'\\') {
+        normalized.pop_back();
+    }
+    return normalized;
+}
+
 [[nodiscard]] bool HasSamePath(const std::filesystem::path& left, const std::filesystem::path& right) {
-    return left == right;
+    return detail::EqualsOrdinalIgnoreCase(
+        NormalizePathForComparison(left),
+        NormalizePathForComparison(right));
 }
 
 [[nodiscard]] bool IsRemoteOrUnsupportedRecycleVolume(const std::filesystem::path& path) {
-    const std::wstring native = path.native();
-    if (native.rfind(L"\\\\?\\UNC\\", 0U) == 0U || native.rfind(L"\\\\", 0U) == 0U) {
+    std::wstring native = path.native();
+    if (native.rfind(L"\\\\?\\UNC\\", 0U) == 0U) {
+        return true;
+    }
+    if (native.rfind(L"\\\\?\\", 0U) == 0U) {
+        native.erase(0U, 4U);
+    } else if (native.rfind(L"\\\\", 0U) == 0U) {
         return true;
     }
 
-    const std::filesystem::path root = path.root_path();
+    const std::filesystem::path root = std::filesystem::path(native).root_path();
     if (root.empty()) {
         return true;
     }
@@ -186,7 +160,7 @@ void SetFailure(
         return false;
     }
     if (item.file.size != item.expected_identity->size ||
-        !IsSameFileTime(item.file.modified_time, item.expected_identity->modified_time)) {
+        !detail::IsSameFileTime(item.file.modified_time, item.expected_identity->modified_time)) {
         SetFailure(
             result,
             RecycleBinCleanupStatus::InvalidRequest,
@@ -214,7 +188,7 @@ void SetFailure(
         return false;
     }
     if (item.retained_file->size != item.retained_identity->size ||
-        !IsSameFileTime(item.retained_file->modified_time, item.retained_identity->modified_time)) {
+        !detail::IsSameFileTime(item.retained_file->modified_time, item.retained_identity->modified_time)) {
         SetFailure(
             result,
             RecycleBinCleanupStatus::InvalidRequest,
@@ -248,22 +222,23 @@ void SetFailure(
     const FileMetadata& file,
     FileIdentity& actual_identity,
     RecycleBinCleanupResult& result) {
-    const UniqueHandle handle(::CreateFileW(
-        file.path.c_str(),
+    const std::wstring open_path = detail::ToExtendedLengthPath(file.path);
+    const detail::ScopedHandle handle(::CreateFileW(
+        open_path.c_str(),
         FILE_READ_ATTRIBUTES,
         FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
         nullptr,
         OPEN_EXISTING,
-        FILE_ATTRIBUTE_NORMAL,
+        FILE_ATTRIBUTE_NORMAL | FILE_FLAG_OPEN_REPARSE_POINT,
         nullptr));
-    if (handle.get() == INVALID_HANDLE_VALUE) {
+    if (!handle.Valid()) {
         const DWORD error_code = ::GetLastError();
         SetFailure(result, StatusFromWin32Error(error_code), error_code,
                    DescribeWin32Error(Text(TextId::CoreCleanupOpenUserCandidate), error_code));
         return false;
     }
     DWORD identity_error{};
-    const FileIdentityReadStatus identity_status = ReadFileIdentity(handle.get(), actual_identity, identity_error);
+    const FileIdentityReadStatus identity_status = ReadFileIdentity(handle.Get(), actual_identity, identity_error);
     if (identity_status == FileIdentityReadStatus::Unsupported) {
         SetFailure(result, RecycleBinCleanupStatus::UnsupportedFile, identity_error,
                    Text(TextId::CoreCleanupDirectoryUnsupported));
@@ -282,15 +257,16 @@ void SetFailure(
     const FileIdentity& expected_identity,
     FileIdentity& actual_identity,
     RecycleBinCleanupResult& result) {
-    const UniqueHandle handle(::CreateFileW(
-        file.path.c_str(),
+    const std::wstring open_path = detail::ToExtendedLengthPath(file.path);
+    const detail::ScopedHandle handle(::CreateFileW(
+        open_path.c_str(),
         FILE_READ_ATTRIBUTES,
         FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
         nullptr,
         OPEN_EXISTING,
-        FILE_ATTRIBUTE_NORMAL,
+        FILE_ATTRIBUTE_NORMAL | FILE_FLAG_OPEN_REPARSE_POINT,
         nullptr));
-    if (handle.get() == INVALID_HANDLE_VALUE) {
+    if (!handle.Valid()) {
         const DWORD error_code = ::GetLastError();
         SetFailure(
             result,
@@ -302,7 +278,7 @@ void SetFailure(
 
     DWORD identity_error{};
     const FileIdentityReadStatus identity_status = ReadFileIdentity(
-        handle.get(), actual_identity, identity_error);
+        handle.Get(), actual_identity, identity_error);
     if (identity_status == FileIdentityReadStatus::Unsupported) {
         SetFailure(
             result,
@@ -417,9 +393,10 @@ void SetFailure(
     if (text.empty()) {
         return {};
     }
-    const int bytes = ::WideCharToMultiByte(
+    DWORD flags = WC_ERR_INVALID_CHARS;
+    int bytes = ::WideCharToMultiByte(
         CP_UTF8,
-        WC_ERR_INVALID_CHARS,
+        flags,
         text.data(),
         static_cast<int>(text.size()),
         nullptr,
@@ -427,12 +404,24 @@ void SetFailure(
         nullptr,
         nullptr);
     if (bytes <= 0) {
-        return {};
+        flags = 0U;
+        bytes = ::WideCharToMultiByte(
+            CP_UTF8,
+            flags,
+            text.data(),
+            static_cast<int>(text.size()),
+            nullptr,
+            0,
+            nullptr,
+            nullptr);
+        if (bytes <= 0) {
+            return {};
+        }
     }
     std::string converted(static_cast<std::size_t>(bytes), '\0');
     if (::WideCharToMultiByte(
             CP_UTF8,
-            WC_ERR_INVALID_CHARS,
+            flags,
             text.data(),
             static_cast<int>(text.size()),
             converted.data(),
@@ -562,9 +551,9 @@ void SetFailure(
         return result;
     }
 
-    const ScopedComInitialization com(COINIT_MULTITHREADED);
-    if (FAILED(com.result())) {
-        result.shell_error = com.result();
+    const detail::ScopedComInitialization com;
+    if (!com.Succeeded()) {
+        result.shell_error = com.hr();
         SetFailure(
             result,
             RecycleBinCleanupStatus::ShellFailure,
@@ -605,9 +594,10 @@ void SetFailure(
         return result;
     }
 
+    const std::wstring parsing_path = detail::ToExtendedLengthPath(path);
     ComPtr<IShellItem> shell_item;
     operation_result = ::SHCreateItemFromParsingName(
-        path.c_str(),
+        parsing_path.c_str(),
         nullptr,
         IID_PPV_ARGS(shell_item.put()));
     if (FAILED(operation_result)) {
@@ -812,9 +802,9 @@ RecycleBinCleanupResult PreflightRecycleBinCleanup(
 
 RecycleBinAuditPathResult GetDefaultRecycleBinAuditLogPath() {
     RecycleBinAuditPathResult result{};
-    const ScopedComInitialization com(COINIT_MULTITHREADED);
-    if (FAILED(com.result())) {
-        result.error = com.result();
+    const detail::ScopedComInitialization com;
+    if (!com.Succeeded()) {
+        result.error = com.hr();
         result.message = Text(TextId::CoreCleanupLocalAppDataFailed);
         return result;
     }
@@ -920,11 +910,11 @@ RecycleBinCleanupResult ExecuteRecycleBinCleanup(
     record.result = result;
     if (AppendRecycleBinAuditRecord(audit_log_path, record, audit_error)) {
         result.audit_written = true;
-    } else if (!result.Recycled()) {
-        SetFailure(result, RecycleBinCleanupStatus::AuditFailure, ERROR_WRITE_FAULT, std::move(audit_error));
     } else {
         result.message += L" ";
-        result.message += Text(TextId::CoreCleanupAuditAppendResultFailed);
+        result.message += audit_error.empty()
+            ? Text(TextId::CoreCleanupAuditAppendResultFailed)
+            : audit_error;
     }
     return result;
 }

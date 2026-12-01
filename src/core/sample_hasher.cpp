@@ -3,6 +3,7 @@
 
 #include "blake3_context.h"
 #include "file_identity_internal.h"
+#include "win32_internal.h"
 
 #include <algorithm>
 #include <array>
@@ -56,29 +57,6 @@ void SetFileError(SampleHashResult& result, const DWORD error_code, const wchar_
         FormatText(message_id, {operation, std::to_wstring(error_code)}));
 }
 
-class ScopedHandle final {
-public:
-    explicit ScopedHandle(const HANDLE handle) noexcept
-        : handle_(handle) {
-    }
-
-    ~ScopedHandle() {
-        if (handle_ != INVALID_HANDLE_VALUE && handle_ != nullptr) {
-            ::CloseHandle(handle_);
-        }
-    }
-
-    ScopedHandle(const ScopedHandle&) = delete;
-    ScopedHandle& operator=(const ScopedHandle&) = delete;
-
-    [[nodiscard]] HANDLE get() const noexcept {
-        return handle_;
-    }
-
-private:
-    HANDLE handle_{};
-};
-
 struct SampleSegment final {
     std::uint64_t offset{};
     std::uint64_t byte_count{};
@@ -126,11 +104,6 @@ void AddSampleDomainAndSize(internal::Blake3Context& hash, const std::uint64_t f
 void AddSampleSegmentHeader(internal::Blake3Context& hash, const SampleSegment& segment) {
     AddUInt64LE(hash, segment.offset);
     AddUInt64LE(hash, segment.byte_count);
-}
-
-bool IsSameFileTime(const FILETIME& left, const FILETIME& right) {
-    return left.dwLowDateTime == right.dwLowDateTime &&
-           left.dwHighDateTime == right.dwHighDateTime;
 }
 
 bool ReadAndHashSegment(
@@ -184,14 +157,7 @@ bool ReadAndHashSegment(
 } // namespace
 
 std::wstring SampleHashValue::ToHex() const {
-    constexpr wchar_t digits[] = L"0123456789abcdef";
-    std::wstring output;
-    output.reserve(bytes.size() * 2U);
-    for (const std::uint8_t byte : bytes) {
-        output.push_back(digits[(byte >> 4U) & 0x0fU]);
-        output.push_back(digits[byte & 0x0fU]);
-    }
-    return output;
+    return detail::ToHex(bytes);
 }
 
 SampleHasher::SampleHasher(SampleHashOptions options)
@@ -249,8 +215,9 @@ SampleHashResult SampleHasher::HashInternal(
     const DWORD scan_hint = result.coverage == HashCoverage::Full
         ? FILE_FLAG_SEQUENTIAL_SCAN
         : FILE_FLAG_RANDOM_ACCESS;
+    const std::wstring open_path = detail::ToExtendedLengthPath(path);
     const HANDLE opened_file = ::CreateFileW(
-        path.c_str(),
+        open_path.c_str(),
         GENERIC_READ,
         FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
         nullptr,
@@ -261,10 +228,10 @@ SampleHashResult SampleHasher::HashInternal(
         SetFileError(result, ::GetLastError(), Text(TextId::CoreSampleOpenCandidate));
         return result;
     }
-    const ScopedHandle file(opened_file);
+    const detail::ScopedHandle file(opened_file);
 
     DWORD identity_error{};
-    const FileIdentityReadStatus initial_status = ReadFileIdentity(file.get(), result.initial_identity, identity_error);
+    const FileIdentityReadStatus initial_status = ReadFileIdentity(file.Get(), result.initial_identity, identity_error);
     if (initial_status == FileIdentityReadStatus::Unsupported) {
         SetFailure(
             result,
@@ -282,15 +249,18 @@ SampleHashResult SampleHasher::HashInternal(
         return result;
     }
     if (expected_modified_time != nullptr &&
-        !IsSameFileTime(result.initial_identity.modified_time, *expected_modified_time)) {
+        !detail::IsSameFileTime(result.initial_identity.modified_time, *expected_modified_time)) {
         SetFailure(result, SampleHashStatus::ChangedDuringScan, ERROR_FILE_INVALID, Text(TextId::CoreFullModifiedBeforeHash));
         return result;
     }
 
     internal::Blake3Context hash;
     std::vector<std::uint8_t> buffer;
+    const std::size_t buffer_size = static_cast<std::size_t>(std::max<std::uint64_t>(
+        1U,
+        std::min<std::uint64_t>(options_.sample_bytes, result.initial_identity.size)));
     try {
-        buffer.resize(options_.sample_bytes);
+        buffer.resize(buffer_size);
     } catch (...) {
         SetFailure(result, SampleHashStatus::IoError, ERROR_NOT_ENOUGH_MEMORY, Text(TextId::CoreSampleAllocateBuffer));
         return result;
@@ -301,21 +271,21 @@ SampleHashResult SampleHasher::HashInternal(
         options_.sample_bytes,
         full_read_threshold);
     if (result.coverage == HashCoverage::Full) {
-        if (!segments.empty() && !ReadAndHashSegment(file.get(), segments.front(), hash, stop_token, buffer, result)) {
+        if (!segments.empty() && !ReadAndHashSegment(file.Get(), segments.front(), hash, stop_token, buffer, result)) {
             return result;
         }
     } else {
         AddSampleDomainAndSize(hash, result.initial_identity.size);
         for (const SampleSegment& segment : segments) {
             AddSampleSegmentHeader(hash, segment);
-            if (!ReadAndHashSegment(file.get(), segment, hash, stop_token, buffer, result)) {
+            if (!ReadAndHashSegment(file.Get(), segment, hash, stop_token, buffer, result)) {
                 return result;
             }
         }
     }
 
     DWORD final_identity_error{};
-    const FileIdentityReadStatus final_status = ReadFileIdentity(file.get(), result.final_identity, final_identity_error);
+    const FileIdentityReadStatus final_status = ReadFileIdentity(file.Get(), result.final_identity, final_identity_error);
     if (final_status == FileIdentityReadStatus::Unsupported) {
         SetFailure(
             result,

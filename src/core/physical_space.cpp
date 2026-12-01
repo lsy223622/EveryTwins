@@ -83,34 +83,35 @@ struct PhysicalEntry final {
         result.allocated_bytes = SaturatingAdd(result.allocated_bytes, entry.identity.allocation_size);
     }
 
-    std::vector<const PhysicalEntry*> maximum_reclaimable;
+    const PhysicalEntry* retained = nullptr;
+    if (maximum_mode && !physical_files.empty()) {
+        bool all_removable = true;
+        for (const auto& [key, entry] : physical_files) {
+            static_cast<void>(key);
+            if (entry.group_path_count != entry.identity.link_count) {
+                all_removable = false;
+                break;
+            }
+            if (retained == nullptr || entry.identity.allocation_size < retained->identity.allocation_size) {
+                retained = &entry;
+            }
+        }
+        if (!all_removable) {
+            retained = nullptr;
+        }
+    }
+
     for (const auto& [key, entry] : physical_files) {
         const bool removes_all_links = maximum_mode
             ? entry.group_path_count == entry.identity.link_count
             : entry.selected_path_count == entry.identity.link_count;
-        if (!removes_all_links) {
+        if (!removes_all_links || &entry == retained) {
             continue;
         }
         result.reclaimable_bytes = SaturatingAdd(result.reclaimable_bytes, entry.identity.allocation_size);
         result.reclaimable_bytes_by_volume[key.volume_serial] = SaturatingAdd(
             result.reclaimable_bytes_by_volume[key.volume_serial],
             entry.identity.allocation_size);
-        maximum_reclaimable.push_back(&entry);
-    }
-
-    if (maximum_mode && maximum_reclaimable.size() == physical_files.size() && !maximum_reclaimable.empty()) {
-        const PhysicalEntry* retained = *std::min_element(
-            maximum_reclaimable.begin(),
-            maximum_reclaimable.end(),
-            [](const PhysicalEntry* left, const PhysicalEntry* right) {
-                return left->identity.allocation_size < right->identity.allocation_size;
-            });
-        result.reclaimable_bytes -= retained->identity.allocation_size;
-        std::uint64_t& volume_bytes = result.reclaimable_bytes_by_volume[retained->identity.volume_serial];
-        volume_bytes -= retained->identity.allocation_size;
-        if (volume_bytes == 0U) {
-            result.reclaimable_bytes_by_volume.erase(retained->identity.volume_serial);
-        }
     }
     return result;
 }

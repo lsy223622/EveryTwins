@@ -202,6 +202,7 @@ private:
     std::condition_variable_any pause_condition_{};
     std::jthread worker_{};
     ScanState state_{ScanState::Created};
+    ScanState state_before_pause_{ScanState::Discovering};
     std::wstring state_message_{};
     ScanStatistics statistics_{};
     std::deque<PendingEvent> pending_events_{};

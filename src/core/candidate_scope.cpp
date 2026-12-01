@@ -1,23 +1,12 @@
 #include "everytwins/candidate_scope.h"
 
+#include "win32_internal.h"
+
 #include <algorithm>
 #include <string_view>
 
 namespace everytwins {
 namespace {
-
-bool EqualsOrdinalIgnoreCase(const std::wstring_view left, const std::wstring_view right) {
-    if (left.size() != right.size()) {
-        return false;
-    }
-
-    return CompareStringOrdinal(
-               left.data(),
-               static_cast<int>(left.size()),
-               right.data(),
-               static_cast<int>(right.size()),
-               TRUE) == CSTR_EQUAL;
-}
 
 bool StartsWithOrdinalIgnoreCase(const std::wstring_view value, const std::wstring_view prefix) {
     return value.size() >= prefix.size() &&
@@ -41,16 +30,17 @@ std::wstring NormalizePathForComparison(const std::filesystem::path& input) {
 }
 
 bool IsPathWithin(const std::wstring_view candidate, const std::wstring_view root) {
-    if (EqualsOrdinalIgnoreCase(candidate, root)) {
+    if (root.empty()) {
+        return false;
+    }
+    if (detail::EqualsOrdinalIgnoreCase(candidate, root)) {
         return true;
     }
-
-    std::wstring root_with_separator(root);
-    if (root_with_separator.empty() || root_with_separator.back() != L'\\') {
-        root_with_separator.push_back(L'\\');
+    if (!StartsWithOrdinalIgnoreCase(candidate, root)) {
+        return false;
     }
-
-    return StartsWithOrdinalIgnoreCase(candidate, root_with_separator);
+    return root.back() == L'\\' ||
+           (candidate.size() > root.size() && candidate[root.size()] == L'\\');
 }
 
 } // namespace
@@ -58,12 +48,18 @@ bool IsPathWithin(const std::wstring_view candidate, const std::wstring_view roo
 CandidateScope::CandidateScope(const QueryOptions& options) {
     include_paths_.reserve(options.include_paths.size());
     for (const auto& path : options.include_paths) {
-        include_paths_.push_back(NormalizePathForComparison(path));
+        std::wstring normalized = NormalizePathForComparison(path);
+        if (!normalized.empty()) {
+            include_paths_.push_back(std::move(normalized));
+        }
     }
 
     exclude_paths_.reserve(options.exclude_paths.size());
     for (const auto& path : options.exclude_paths) {
-        exclude_paths_.push_back(NormalizePathForComparison(path));
+        std::wstring normalized = NormalizePathForComparison(path);
+        if (!normalized.empty()) {
+            exclude_paths_.push_back(std::move(normalized));
+        }
     }
 }
 

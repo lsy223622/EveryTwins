@@ -2,6 +2,7 @@
 
 #include "everytwins/everything_client.h"
 
+#include <atomic>
 #include <cstddef>
 #include <cstdint>
 #include <filesystem>
@@ -50,7 +51,7 @@ private:
     [[nodiscard]] std::filesystem::path AllocateSpoolPath();
 
     std::filesystem::path directory_{};
-    std::uint64_t next_spool_index_{};
+    std::atomic<std::uint64_t> next_spool_index_{};
 };
 
 struct SpilledGroupData;

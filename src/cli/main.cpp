@@ -42,44 +42,59 @@ struct SampleCandidate final {
     everytwins::HashCoverage coverage{everytwins::HashCoverage::Sampled};
 };
 
-void PrintUsage() {
-    const std::wstring usage(everytwins::Text(everytwins::TextId::CliUsage));
-    const HANDLE output = GetStdHandle(STD_OUTPUT_HANDLE);
+void WriteHandleText(const DWORD std_handle_id, const std::wstring_view text) {
+    if (text.empty()) {
+        return;
+    }
+    const HANDLE output = GetStdHandle(std_handle_id);
     DWORD console_mode{};
-    if (output != INVALID_HANDLE_VALUE &&
+    if (output != INVALID_HANDLE_VALUE && output != nullptr &&
         GetConsoleMode(output, &console_mode) != FALSE) {
         DWORD written{};
         if (WriteConsoleW(
                 output,
-                usage.data(),
-                static_cast<DWORD>(usage.size()),
+                text.data(),
+                static_cast<DWORD>(text.size()),
                 &written,
                 nullptr) != FALSE) {
             return;
         }
     }
 
-    const int utf8_size = WideCharToMultiByte(
+    DWORD flags = WC_ERR_INVALID_CHARS;
+    int utf8_size = WideCharToMultiByte(
         CP_UTF8,
-        WC_ERR_INVALID_CHARS,
-        usage.data(),
-        static_cast<int>(usage.size()),
+        flags,
+        text.data(),
+        static_cast<int>(text.size()),
         nullptr,
         0,
         nullptr,
         nullptr);
+    if (utf8_size <= 0) {
+        flags = 0U;
+        utf8_size = WideCharToMultiByte(
+            CP_UTF8,
+            flags,
+            text.data(),
+            static_cast<int>(text.size()),
+            nullptr,
+            0,
+            nullptr,
+            nullptr);
+    }
     if (utf8_size > 0) {
         std::string utf8(static_cast<std::size_t>(utf8_size), '\0');
         WideCharToMultiByte(
             CP_UTF8,
-            WC_ERR_INVALID_CHARS,
-            usage.data(),
-            static_cast<int>(usage.size()),
+            flags,
+            text.data(),
+            static_cast<int>(text.size()),
             utf8.data(),
             utf8_size,
             nullptr,
             nullptr);
-        if (output != INVALID_HANDLE_VALUE) {
+        if (output != INVALID_HANDLE_VALUE && output != nullptr) {
             DWORD written{};
             if (WriteFile(
                     output,
@@ -90,10 +105,22 @@ void PrintUsage() {
                 return;
             }
         }
-        std::cout << utf8;
+        (std_handle_id == STD_ERROR_HANDLE ? std::cerr : std::cout) << utf8;
         return;
     }
-    std::wcout << usage;
+    (std_handle_id == STD_ERROR_HANDLE ? std::wcerr : std::wcout) << text;
+}
+
+void WriteStdout(const std::wstring_view text) {
+    WriteHandleText(STD_OUTPUT_HANDLE, text);
+}
+
+void WriteStderr(const std::wstring_view text) {
+    WriteHandleText(STD_ERROR_HANDLE, text);
+}
+
+void PrintUsage() {
+    WriteStdout(everytwins::Text(everytwins::TextId::CliUsage));
 }
 
 std::wstring LowerAscii(std::wstring value) {
@@ -238,17 +265,22 @@ bool ParseCommandLine(const int argc, wchar_t* argv[], CommandLine& command_line
 }
 
 void PrintError(const everytwins::EverythingError& error) {
-    std::wcerr << everytwins::Text(everytwins::TextId::CliErrorPrefix) << error.message;
+    std::wstring line(everytwins::Text(everytwins::TextId::CliErrorPrefix));
+    line += error.message;
     if (error.sdk_error != 0U) {
-        std::wcerr << everytwins::FormatText(
+        line += everytwins::FormatText(
             everytwins::TextId::CliSdkErrorTemplate,
             {std::to_wstring(error.sdk_error)});
     }
-    std::wcerr << L'\n';
+    line.push_back(L'\n');
+    WriteStderr(line);
 }
 
 void PrintGroupingError(const everytwins::GroupingError& error) {
-    std::wcerr << everytwins::Text(everytwins::TextId::CliErrorPrefix) << error.message << L'\n';
+    WriteStderr(
+        std::wstring(everytwins::Text(everytwins::TextId::CliErrorPrefix)) +
+        error.message +
+        L"\n");
 }
 
 const wchar_t* SampleStatusName(const everytwins::SampleHashStatus status) {
@@ -349,8 +381,10 @@ int wmain(const int argc, wchar_t* argv[]) {
     CommandLine command_line{};
     std::wstring parse_error;
     if (!ParseCommandLine(argc, argv, command_line, parse_error)) {
-        std::wcerr << everytwins::Text(everytwins::TextId::CliErrorPrefix)
-                   << parse_error << L"\n\n";
+        WriteStderr(
+            std::wstring(everytwins::Text(everytwins::TextId::CliErrorPrefix)) +
+            parse_error +
+            L"\n\n");
         PrintUsage();
         return 2;
     }
@@ -368,12 +402,12 @@ int wmain(const int argc, wchar_t* argv[]) {
         return 1;
     }
 
-    std::wcout << everytwins::FormatText(
+    WriteStdout(everytwins::FormatText(
         everytwins::TextId::CliConnectedTemplate,
         {capabilities.version.ToString(),
          capabilities.supports_fast_size_sort
              ? everytwins::Text(everytwins::TextId::CliYes)
-             : everytwins::Text(everytwins::TextId::CliNo)});
+             : everytwins::Text(everytwins::TextId::CliNo)}));
 
     everytwins::GroupingError grouping_error{};
     const auto temporary_storage = everytwins::SessionTemporaryStorage::Create({}, grouping_error);
@@ -414,19 +448,19 @@ int wmain(const int argc, wchar_t* argv[]) {
         everytwins::GroupingError iteration_error{};
         std::map<std::wstring, std::vector<SampleCandidate>> sample_buckets;
         std::uint64_t group_sample_failure_count{};
-        std::wcout << everytwins::FormatText(
+        WriteStdout(everytwins::FormatText(
             everytwins::TextId::CliSizeGroupTemplate,
             {std::to_wstring(emitted_group_count + 1U),
              FormatByteCount(group.size()),
              std::to_wstring(group.file_count()),
              group.is_spilled()
                  ? everytwins::Text(everytwins::TextId::CliMetadataSpooled)
-                 : L""});
+                 : L""}));
         const bool read_succeeded = group.ForEachFile(
             [&](const everytwins::FileMetadata& candidate) {
-                std::wcout << L"  " << EscapePathForOutput(candidate.path);
+                WriteStdout(L"  " + EscapePathForOutput(candidate.path));
                 if (command_line.metadata_only) {
-                    std::wcout << L'\n';
+                    WriteStdout(L"\n");
                     return true;
                 }
 
@@ -434,11 +468,11 @@ int wmain(const int argc, wchar_t* argv[]) {
                 if (!sample.Succeeded()) {
                     ++sample_failure_count;
                     ++group_sample_failure_count;
-                    std::wcout << everytwins::FormatText(
+                    WriteStdout(everytwins::FormatText(
                         everytwins::TextId::CliSampleStatusTemplate,
-                        {SampleStatusName(sample.status)});
+                        {SampleStatusName(sample.status)}));
                     if (!sample.message.empty()) {
-                        std::wcout << L"    " << sample.message << L'\n';
+                        WriteStdout(L"    " + sample.message + L"\n");
                     }
                     return true;
                 }
@@ -447,13 +481,13 @@ int wmain(const int argc, wchar_t* argv[]) {
                 sample_bytes_read += sample.bytes_read;
                 if (sample.coverage == everytwins::HashCoverage::Full) {
                     ++sample_full_coverage_count;
-                    std::wcout << everytwins::FormatText(
+                    WriteStdout(everytwins::FormatText(
                         everytwins::TextId::CliFullCoverageTemplate,
-                        {std::to_wstring(sample.bytes_read)});
+                        {std::to_wstring(sample.bytes_read)}));
                 } else {
-                    std::wcout << everytwins::FormatText(
+                    WriteStdout(everytwins::FormatText(
                         everytwins::TextId::CliSampledCoverageTemplate,
-                        {std::to_wstring(sample.bytes_read)});
+                        {std::to_wstring(sample.bytes_read)}));
                 }
                 sample_buckets[sample.fingerprint.ToHex()].push_back({
                     candidate,
@@ -494,41 +528,41 @@ int wmain(const int argc, wchar_t* argv[]) {
 
                 if (command_line.hash_mode == HashMode::SampleOnly) {
                     if (all_full_coverage) {
-                        std::wcout << everytwins::FormatText(
+                        WriteStdout(everytwins::FormatText(
                             everytwins::TextId::CliContentMatchedTemplate,
-                            {fingerprint, std::to_wstring(candidates.size())});
+                            {fingerprint, std::to_wstring(candidates.size())}));
                     } else {
-                        std::wcout << everytwins::FormatText(
+                        WriteStdout(everytwins::FormatText(
                             everytwins::TextId::CliSampleMatchedTemplate,
-                            {fingerprint, std::to_wstring(candidates.size())});
+                            {fingerprint, std::to_wstring(candidates.size())}));
                     }
                     continue;
                 }
 
-                std::wcout << everytwins::FormatText(
+                WriteStdout(everytwins::FormatText(
                     everytwins::TextId::CliSampleMatchedFollowupTemplate,
-                    {fingerprint, std::to_wstring(candidates.size())});
+                    {fingerprint, std::to_wstring(candidates.size())}));
                 std::map<std::wstring, std::uint64_t> full_hash_buckets;
                 std::uint64_t group_full_hash_failure_count{};
                 for (const SampleCandidate& candidate : candidates) {
-                    std::wcout << L"    " << EscapePathForOutput(candidate.metadata.path);
+                    WriteStdout(L"    " + EscapePathForOutput(candidate.metadata.path));
                     everytwins::FullHashValue full_fingerprint{};
                     if (candidate.coverage == everytwins::HashCoverage::Full) {
                         full_fingerprint.bytes = candidate.fingerprint.bytes;
                         ++full_hash_success_count;
                         ++full_hash_reused_count;
-                        std::wcout << everytwins::Text(everytwins::TextId::CliFullHashReused);
+                        WriteStdout(everytwins::Text(everytwins::TextId::CliFullHashReused));
                     } else {
                         ++full_hash_attempt_count;
                         const everytwins::FullHashResult full_hash = full_hasher.Hash(candidate.metadata);
                         if (!full_hash.Succeeded()) {
                             ++full_hash_failure_count;
                             ++group_full_hash_failure_count;
-                            std::wcout << everytwins::FormatText(
+                            WriteStdout(everytwins::FormatText(
                                 everytwins::TextId::CliFullHashStatusTemplate,
-                                {FullHashStatusName(full_hash.status)});
+                                {FullHashStatusName(full_hash.status)}));
                             if (!full_hash.message.empty()) {
-                                std::wcout << L"      " << full_hash.message << L'\n';
+                                WriteStdout(L"      " + full_hash.message + L"\n");
                             }
                             continue;
                         }
@@ -536,9 +570,9 @@ int wmain(const int argc, wchar_t* argv[]) {
                         ++full_hash_success_count;
                         full_hash_bytes_read += full_hash.bytes_read;
                         full_fingerprint = full_hash.fingerprint;
-                        std::wcout << everytwins::FormatText(
+                        WriteStdout(everytwins::FormatText(
                             everytwins::TextId::CliFullHashedTemplate,
-                            {std::to_wstring(full_hash.bytes_read)});
+                            {std::to_wstring(full_hash.bytes_read)}));
                     }
                     ++full_hash_buckets[full_fingerprint.ToHex()];
                 }
@@ -550,9 +584,9 @@ int wmain(const int argc, wchar_t* argv[]) {
                     if (count >= 2U) {
                         ++group_full_hash_matched_group_count;
                         group_full_hash_matched_count += count;
-                        std::wcout << everytwins::FormatText(
+                        WriteStdout(everytwins::FormatText(
                             everytwins::TextId::CliDuplicateConfirmedTemplate,
-                            {full_hash, std::to_wstring(count)});
+                            {full_hash, std::to_wstring(count)}));
                     } else {
                         group_full_hash_rejected_count += count;
                     }
@@ -560,22 +594,22 @@ int wmain(const int argc, wchar_t* argv[]) {
                 full_hash_rejected_count += group_full_hash_rejected_count;
                 full_hash_matched_count += group_full_hash_matched_count;
                 full_hash_matched_group_count += group_full_hash_matched_group_count;
-                std::wcout << everytwins::FormatText(
+                WriteStdout(everytwins::FormatText(
                     everytwins::TextId::CliFullHashSummaryTemplate,
                     {std::to_wstring(group_full_hash_rejected_count),
                      std::to_wstring(group_full_hash_failure_count),
                      std::to_wstring(group_full_hash_matched_count),
-                     std::to_wstring(group_full_hash_matched_group_count)});
+                     std::to_wstring(group_full_hash_matched_group_count)}));
             }
             sample_rejected_count += group_sample_rejected_count;
             sample_matched_count += group_sample_matched_count;
             sample_matched_group_count += group_sample_matched_group_count;
-            std::wcout << everytwins::FormatText(
+            WriteStdout(everytwins::FormatText(
                 everytwins::TextId::CliSampleSummaryTemplate,
                 {std::to_wstring(group_sample_rejected_count),
                  std::to_wstring(group_sample_failure_count),
                  std::to_wstring(group_sample_matched_count),
-                 std::to_wstring(group_sample_matched_group_count)});
+                 std::to_wstring(group_sample_matched_group_count)}));
         }
 
         ++emitted_group_count;
@@ -621,7 +655,7 @@ int wmain(const int argc, wchar_t* argv[]) {
         }
     }
 
-    std::wcout << everytwins::FormatText(
+    WriteStdout(everytwins::FormatText(
         everytwins::TextId::CliQuerySummaryTemplate,
         {statistics.search_expression,
          std::to_wstring(statistics.native_result_count),
@@ -631,9 +665,9 @@ int wmain(const int argc, wchar_t* argv[]) {
          std::to_wstring(statistics.skipped_root_result_count),
          std::to_wstring(statistics.skipped_reparse_point_count),
          std::to_wstring(statistics.skipped_unsupported_volume_count),
-         std::to_wstring(statistics.skipped_invalid_result_count)});
+         std::to_wstring(statistics.skipped_invalid_result_count)}));
 
-    std::wcout << everytwins::FormatText(
+    WriteStdout(everytwins::FormatText(
         everytwins::TextId::CliGroupingSummaryTemplate,
         {std::to_wstring(grouping_statistics.source_size_group_count),
          std::to_wstring(emitted_group_count),
@@ -641,10 +675,10 @@ int wmain(const int argc, wchar_t* argv[]) {
          std::to_wstring(grouping_statistics.largest_group_entry_count),
          std::to_wstring(grouping_statistics.max_in_memory_group_entry_count),
          std::to_wstring(grouping_statistics.spilled_group_count),
-         std::to_wstring(grouping_statistics.spilled_entry_count)});
+         std::to_wstring(grouping_statistics.spilled_entry_count)}));
 
     if (!command_line.metadata_only) {
-        std::wcout << everytwins::FormatText(
+        WriteStdout(everytwins::FormatText(
             everytwins::TextId::CliSampleOverallSummaryTemplate,
             {std::to_wstring(sample_success_count),
              std::to_wstring(sample_bytes_read),
@@ -652,11 +686,11 @@ int wmain(const int argc, wchar_t* argv[]) {
              std::to_wstring(sample_failure_count),
              std::to_wstring(sample_rejected_count),
              std::to_wstring(sample_matched_count),
-             std::to_wstring(sample_matched_group_count)});
+             std::to_wstring(sample_matched_group_count)}));
         if (command_line.hash_mode == HashMode::SampleOnly) {
-            std::wcout << everytwins::Text(everytwins::TextId::CliSampleOnlyModeTemplate);
+            WriteStdout(everytwins::Text(everytwins::TextId::CliSampleOnlyModeTemplate));
         } else {
-            std::wcout << everytwins::FormatText(
+            WriteStdout(everytwins::FormatText(
                 everytwins::TextId::CliFullHashOverallSummaryTemplate,
                 {std::to_wstring(full_hash_attempt_count),
                  std::to_wstring(full_hash_success_count),
@@ -665,12 +699,12 @@ int wmain(const int argc, wchar_t* argv[]) {
                  std::to_wstring(full_hash_failure_count),
                  std::to_wstring(full_hash_rejected_count),
                  std::to_wstring(full_hash_matched_count),
-                 std::to_wstring(full_hash_matched_group_count)});
+                 std::to_wstring(full_hash_matched_group_count)}));
         }
     }
 
     if (statistics.callback_stopped) {
-        std::wcout << everytwins::Text(everytwins::TextId::CliLimitStopped);
+        WriteStdout(everytwins::Text(everytwins::TextId::CliLimitStopped));
     }
 
     return 0;

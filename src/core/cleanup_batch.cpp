@@ -3,6 +3,7 @@
 #include "everytwins/physical_space.h"
 
 #include <algorithm>
+#include <unordered_map>
 #include <utility>
 
 namespace everytwins {
@@ -157,13 +158,16 @@ void RunCleanupBatch(
     const std::stop_token stop_token) {
     std::size_t completed{};
     std::uint64_t remaining = selected_estimated_reclaim_bytes;
-    std::vector<std::size_t> pending_indices;
-    pending_indices.reserve(work_items.size());
+    std::unordered_map<std::uint64_t, std::vector<std::size_t>> pending_by_group;
     for (const CleanupBatchWorkItem& work : work_items) {
-        pending_indices.push_back(work.target_index);
+        pending_by_group[work.group_id].push_back(work.target_index);
     }
 
     for (const CleanupBatchWorkItem& work : work_items) {
+        if (stop_token.stop_requested()) {
+            break;
+        }
+        auto& pending_indices = pending_by_group[work.group_id];
         const PhysicalSpaceTransition transition = work.group
             ? EstimateSelectedReclaimableTransition(*work.group, pending_indices, work.target_index)
             : PhysicalSpaceTransition{};
