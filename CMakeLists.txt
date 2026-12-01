@@ -130,6 +130,10 @@ target_compile_options(everytwins_cli PRIVATE /W4 /wd4201 /permissive- /EHsc /ut
 
 add_executable(everytwins_gui WIN32
     src/gui/main.cpp
+    src/gui/gui_common.cpp
+    src/gui/range_editor_dialog.cpp
+    src/gui/scan_diagnostics_window.cpp
+    src/gui/cleanup_results_window.cpp
     src/gui/main_window.cpp
     src/gui/everytwins_gui.manifest
     src/gui/everytwins.rc
