@@ -34,6 +34,7 @@
 #include <string>
 #include <string_view>
 #include <thread>
+#include <unordered_map>
 #include <utility>
 #include <vector>
 
@@ -63,6 +64,70 @@ constexpr std::size_t kMaximumDiagnosticErrors = 256U;
 // The range editor is a separately created native window, so the standard
 // message loop needs this handle to provide dialog-style Tab and Escape keys.
 HWND g_active_range_editor{};
+
+class ScopedComSta final {
+public:
+    ScopedComSta() noexcept {
+        hr_ = ::CoInitializeEx(nullptr, COINIT_APARTMENTTHREADED | COINIT_DISABLE_OLE1DDE);
+        if (hr_ == S_OK || hr_ == S_FALSE) {
+            initialized_ = true;
+        }
+    }
+
+    ~ScopedComSta() {
+        if (initialized_) {
+            ::CoUninitialize();
+        }
+    }
+
+    ScopedComSta(const ScopedComSta&) = delete;
+    ScopedComSta& operator=(const ScopedComSta&) = delete;
+
+    [[nodiscard]] bool Succeeded() const noexcept {
+        return SUCCEEDED(hr_) || hr_ == RPC_E_CHANGED_MODE;
+    }
+
+private:
+    HRESULT hr_{E_FAIL};
+    bool initialized_{false};
+};
+
+[[nodiscard]] std::optional<std::wstring> BrowseForFolderModern(
+    const HWND owner,
+    const wchar_t* title) {
+    IFileOpenDialog* dialog = nullptr;
+    HRESULT hr = ::CoCreateInstance(
+        CLSID_FileOpenDialog,
+        nullptr,
+        CLSCTX_INPROC_SERVER,
+        IID_PPV_ARGS(&dialog));
+    if (FAILED(hr) || dialog == nullptr) {
+        return std::nullopt;
+    }
+
+    DWORD options = 0U;
+    if (SUCCEEDED(dialog->GetOptions(&options))) {
+        dialog->SetOptions(options | FOS_PICKFOLDERS | FOS_FORCEFILESYSTEM | FOS_PATHMUSTEXIST);
+    }
+    if (title != nullptr) {
+        dialog->SetTitle(title);
+    }
+
+    std::optional<std::wstring> selected;
+    if (SUCCEEDED(dialog->Show(owner))) {
+        IShellItem* item = nullptr;
+        if (SUCCEEDED(dialog->GetResult(&item)) && item != nullptr) {
+            PWSTR path = nullptr;
+            if (SUCCEEDED(item->GetDisplayName(SIGDN_FILESYSPATH, &path)) && path != nullptr) {
+                selected = path;
+                ::CoTaskMemFree(path);
+            }
+            item->Release();
+        }
+    }
+    dialog->Release();
+    return selected;
+}
 
 LRESULT CALLBACK PreviewPaneWindowProcedure(
     const HWND window,
@@ -236,6 +301,16 @@ const ResultColumnSpec kResultColumns[] = {
     const std::uint64_t right) {
     const std::uint64_t maximum = (std::numeric_limits<std::uint64_t>::max)();
     return right > maximum - left ? maximum : left + right;
+}
+
+[[nodiscard]] std::uint64_t SaturatingMultiply(
+    const std::uint64_t left,
+    const std::uint64_t right) {
+    if (left == 0U || right == 0U) {
+        return 0U;
+    }
+    const std::uint64_t maximum = (std::numeric_limits<std::uint64_t>::max)();
+    return left > maximum / right ? maximum : left * right;
 }
 
 [[nodiscard]] std::wstring WindowText(const HWND window) {
@@ -447,11 +522,14 @@ public:
         window_class.hbrBackground = reinterpret_cast<HBRUSH>(COLOR_WINDOW + 1);
         window_class.lpszClassName = kRangeEditorWindowClassName;
         if (RegisterClassExW(&window_class) == 0 && GetLastError() != ERROR_CLASS_ALREADY_EXISTS) {
+            delete this;
             return false;
         }
 
         const UINT dpi = GetDpiForWindow(owner_);
         UpdateUiFont(dpi);
+        bool destroyed_in_ncdestroy = false;
+        destroyed_flag_ = &destroyed_in_ncdestroy;
         window_ = CreateWindowExW(
             WS_EX_DLGMODALFRAME | WS_EX_CONTROLPARENT,
             kRangeEditorWindowClassName,
@@ -465,11 +543,18 @@ public:
             nullptr,
             GetModuleHandleW(nullptr),
             this);
+        if (!destroyed_in_ncdestroy) {
+            destroyed_flag_ = nullptr;
+        }
         if (window_ == nullptr) {
+            if (!destroyed_in_ncdestroy) {
+                delete this;
+            }
             return false;
         }
         g_active_range_editor = window_;
         EnableWindow(owner_, FALSE);
+        owner_disabled_ = true;
         ShowWindow(window_, SW_SHOW);
         UpdateWindow(window_);
         return true;
@@ -508,7 +593,8 @@ private:
             return 0;
         }
         case WM_DPICHANGED: {
-            UpdateUiFont(HIWORD(w_param));
+            const UINT new_dpi = HIWORD(w_param);
+            UpdateUiFont(new_dpi);
             const auto* suggested = reinterpret_cast<const RECT*>(l_param);
             if (SetWindowPos(
                 window_,
@@ -523,6 +609,10 @@ private:
             return 0;
         }
         case WM_SETTINGCHANGE:
+            if (w_param != SPI_SETNONCLIENTMETRICS) {
+                return 0;
+            }
+            [[fallthrough]];
         case WM_FONTCHANGE:
             UpdateUiFont(GetDpiForWindow(window_));
             LayoutControls();
@@ -747,9 +837,9 @@ private:
     }
 
     [[nodiscard]] static std::wstring PathListItemText(const HWND list, const int index) {
-        std::array<wchar_t, 32768U> text{};
+        std::wstring text(32768U, L'\0');
         ListView_GetItemText(list, index, 0, text.data(), static_cast<int>(text.size()));
-        return Trim(text.data());
+        return Trim(text.c_str());
     }
 
     [[nodiscard]] static std::vector<std::filesystem::path> PathListItems(const HWND list) {
@@ -778,27 +868,20 @@ private:
     }
 
     void AppendSelectedFolder(const HWND target_list, const wchar_t* title) const {
-        BROWSEINFOW options{};
-        options.hwndOwner = window_;
-        options.lpszTitle = title;
-        options.ulFlags = BIF_RETURNONLYFSDIRS;
-        LPITEMIDLIST item_id_list = SHBrowseForFolderW(&options);
-        if (item_id_list == nullptr) {
+        const std::optional<std::wstring> selected = BrowseForFolderModern(window_, title);
+        if (!selected.has_value() || selected->empty()) {
             return;
         }
-        wchar_t path[MAX_PATH]{};
-        if (SHGetPathFromIDListW(item_id_list, path) != FALSE) {
-            LVITEMW item{};
-            item.mask = LVIF_TEXT;
-            item.iItem = ListView_GetItemCount(target_list);
-            item.pszText = path;
-            const int inserted = ListView_InsertItem(target_list, &item);
-            if (inserted >= 0) {
-                ListView_SetItemState(target_list, inserted, LVIS_SELECTED | LVIS_FOCUSED, LVIS_SELECTED | LVIS_FOCUSED);
-                ListView_EnsureVisible(target_list, inserted, FALSE);
-            }
+        std::wstring path = *selected;
+        LVITEMW item{};
+        item.mask = LVIF_TEXT;
+        item.iItem = ListView_GetItemCount(target_list);
+        item.pszText = path.data();
+        const int inserted = ListView_InsertItem(target_list, &item);
+        if (inserted >= 0) {
+            ListView_SetItemState(target_list, inserted, LVIS_SELECTED | LVIS_FOCUSED, LVIS_SELECTED | LVIS_FOCUSED);
+            ListView_EnsureVisible(target_list, inserted, FALSE);
         }
-        CoTaskMemFree(item_id_list);
     }
 
     void CompleteAndDestroy() {
@@ -809,7 +892,7 @@ private:
             DeleteObject(ui_font_);
             ui_font_ = nullptr;
         }
-        if (owner_ != nullptr && IsWindow(owner_) != FALSE) {
+        if (owner_disabled_ && owner_ != nullptr && IsWindow(owner_) != FALSE) {
             EnableWindow(owner_, TRUE);
             SetForegroundWindow(owner_);
             RangeEditorResult* result = pending_result_.release();
@@ -817,11 +900,16 @@ private:
                 delete result;
             }
         }
+        if (destroyed_flag_ != nullptr) {
+            *destroyed_flag_ = true;
+        }
         window_ = nullptr;
         delete this;
     }
 
     HWND owner_{};
+    bool owner_disabled_{};
+    bool* destroyed_flag_{};
     HWND window_{};
     HWND include_label_{};
     HWND include_list_{};
@@ -901,11 +989,14 @@ public:
         window_class.hbrBackground = reinterpret_cast<HBRUSH>(COLOR_WINDOW + 1);
         window_class.lpszClassName = kScanDiagnosticsWindowClassName;
         if (RegisterClassExW(&window_class) == 0 && GetLastError() != ERROR_CLASS_ALREADY_EXISTS) {
+            delete this;
             return false;
         }
 
         const UINT dpi = GetDpiForWindow(owner_);
         UpdateUiFont(dpi);
+        bool destroyed_in_ncdestroy = false;
+        destroyed_flag_ = &destroyed_in_ncdestroy;
         window_ = CreateWindowExW(
             WS_EX_DLGMODALFRAME,
             kScanDiagnosticsWindowClassName,
@@ -919,7 +1010,13 @@ public:
             nullptr,
             GetModuleHandleW(nullptr),
             this);
+        if (!destroyed_in_ncdestroy) {
+            destroyed_flag_ = nullptr;
+        }
         if (window_ == nullptr) {
+            if (!destroyed_in_ncdestroy) {
+                delete this;
+            }
             return false;
         }
         ShowWindow(window_, SW_SHOW);
@@ -960,7 +1057,8 @@ private:
             return 0;
         }
         case WM_DPICHANGED: {
-            UpdateUiFont(HIWORD(w_param));
+            const UINT new_dpi = HIWORD(w_param);
+            UpdateUiFont(new_dpi);
             const auto* suggested = reinterpret_cast<const RECT*>(l_param);
             if (SetWindowPos(
                 window_,
@@ -975,6 +1073,10 @@ private:
             return 0;
         }
         case WM_SETTINGCHANGE:
+            if (w_param != SPI_SETNONCLIENTMETRICS) {
+                return 0;
+            }
+            [[fallthrough]];
         case WM_FONTCHANGE:
             UpdateUiFont(GetDpiForWindow(window_));
             LayoutControls();
@@ -1214,11 +1316,15 @@ private:
                 reinterpret_cast<WPARAM>(this),
                 reinterpret_cast<LPARAM>(closing_window));
         }
+        if (destroyed_flag_ != nullptr) {
+            *destroyed_flag_ = true;
+        }
         window_ = nullptr;
         delete this;
     }
 
     HWND owner_{};
+    bool* destroyed_flag_{};
     HWND window_{};
     HWND summary_label_{};
     std::array<HWND, 7U> summary_rows_{};
@@ -1303,11 +1409,14 @@ public:
         window_class.hbrBackground = reinterpret_cast<HBRUSH>(COLOR_WINDOW + 1);
         window_class.lpszClassName = kCleanupResultsWindowClassName;
         if (RegisterClassExW(&window_class) == 0 && GetLastError() != ERROR_CLASS_ALREADY_EXISTS) {
+            delete this;
             return false;
         }
 
         const UINT dpi = GetDpiForWindow(owner_);
         UpdateUiFont(dpi);
+        bool destroyed_in_ncdestroy = false;
+        destroyed_flag_ = &destroyed_in_ncdestroy;
         window_ = CreateWindowExW(
             WS_EX_DLGMODALFRAME,
             kCleanupResultsWindowClassName,
@@ -1321,7 +1430,13 @@ public:
             nullptr,
             GetModuleHandleW(nullptr),
             this);
+        if (!destroyed_in_ncdestroy) {
+            destroyed_flag_ = nullptr;
+        }
         if (window_ == nullptr) {
+            if (!destroyed_in_ncdestroy) {
+                delete this;
+            }
             return false;
         }
         ShowWindow(window_, SW_SHOW);
@@ -1380,7 +1495,9 @@ private:
             return 0;
         }
         case WM_DPICHANGED: {
-            UpdateUiFont(HIWORD(w_param));
+            const UINT new_dpi = HIWORD(w_param);
+            UpdateUiFont(new_dpi);
+            UpdateColumnWidths(new_dpi);
             const auto* suggested = reinterpret_cast<const RECT*>(l_param);
             if (SetWindowPos(
                 window_,
@@ -1395,6 +1512,10 @@ private:
             return 0;
         }
         case WM_SETTINGCHANGE:
+            if (w_param != SPI_SETNONCLIENTMETRICS) {
+                return 0;
+            }
+            [[fallthrough]];
         case WM_FONTCHANGE:
             UpdateUiFont(GetDpiForWindow(window_));
             LayoutControls();
@@ -1473,6 +1594,19 @@ private:
         }
         LayoutControls();
         return true;
+    }
+
+    void UpdateColumnWidths(const UINT dpi) const {
+        if (records_ == nullptr) {
+            return;
+        }
+        constexpr std::array<int, 4U> kColumnWidthsAt96Dpi{{150, 110, 360, 280}};
+        for (int index = 0; index < static_cast<int>(kColumnWidthsAt96Dpi.size()); ++index) {
+            ListView_SetColumnWidth(
+                records_,
+                index,
+                ScaleForDpi(kColumnWidthsAt96Dpi[static_cast<std::size_t>(index)], dpi));
+        }
     }
 
     void AddColumn(const int index, const wchar_t* title, const int width_at_96_dpi) const {
@@ -1578,6 +1712,9 @@ private:
 
     void CompleteAndDestroy() {
         const HWND completed_window = window_;
+        if (destroyed_flag_ != nullptr) {
+            *destroyed_flag_ = true;
+        }
         window_ = nullptr;
         if (owner_ != nullptr && IsWindow(owner_) != FALSE) {
             SendMessageW(
@@ -1590,6 +1727,7 @@ private:
     }
 
     HWND owner_{};
+    bool* destroyed_flag_{};
     HWND window_{};
     HWND summary_label_{};
     HWND records_{};
@@ -1603,6 +1741,10 @@ class MainWindow final {
 public:
     ~MainWindow() {
         ShutdownPreviewWorker();
+        if (button_theme_ != nullptr) {
+            CloseThemeData(button_theme_);
+            button_theme_ = nullptr;
+        }
         if (preview_bitmap_ != nullptr) {
             DeleteObject(preview_bitmap_);
             preview_bitmap_ = nullptr;
@@ -1619,14 +1761,14 @@ public:
             IMAGE_ICON,
             GetSystemMetrics(SM_CXICON),
             GetSystemMetrics(SM_CYICON),
-            LR_DEFAULTCOLOR));
+            LR_DEFAULTCOLOR | LR_SHARED));
         const HICON small_icon = static_cast<HICON>(LoadImageW(
             instance,
             MAKEINTRESOURCEW(IDI_EVERYTWINS),
             IMAGE_ICON,
             GetSystemMetrics(SM_CXSMICON),
             GetSystemMetrics(SM_CYSMICON),
-            LR_DEFAULTCOLOR));
+            LR_DEFAULTCOLOR | LR_SHARED));
         const WNDCLASSEXW window_class{
             sizeof(window_class),
             0,
@@ -1641,6 +1783,7 @@ public:
             kWindowClassName,
             small_icon != nullptr ? small_icon : LoadIconW(nullptr, IDI_APPLICATION)};
         if (RegisterClassExW(&window_class) == 0 && GetLastError() != ERROR_CLASS_ALREADY_EXISTS) {
+            delete this;
             return false;
         }
 
@@ -1664,6 +1807,10 @@ public:
         ShowWindow(hwnd_, show_command);
         UpdateWindow(hwnd_);
         return true;
+    }
+
+    [[nodiscard]] HWND hwnd() const noexcept {
+        return hwnd_;
     }
 
 private:
@@ -1698,7 +1845,12 @@ private:
             return 0;
         }
         case WM_DPICHANGED: {
-            UpdateUiFont(HIWORD(w_param));
+            const UINT new_dpi = HIWORD(w_param);
+            const UINT old_dpi = current_dpi_ != 0U ? current_dpi_ : new_dpi;
+            current_dpi_ = new_dpi;
+            UpdateUiFont(new_dpi, false);
+            ScaleResultColumnWidths(old_dpi, new_dpi);
+            ReopenButtonTheme();
             const auto* suggested = reinterpret_cast<const RECT*>(l_param);
             SetWindowPos(
                 hwnd_,
@@ -1708,12 +1860,21 @@ private:
                 suggested->right - suggested->left,
                 suggested->bottom - suggested->top,
                 SWP_NOZORDER | SWP_NOACTIVATE);
-            LayoutControls();
             return 0;
         }
+        case WM_THEMECHANGED:
+            ReopenButtonTheme();
+            if (results_ != nullptr) {
+                InvalidateRect(results_, nullptr, FALSE);
+            }
+            return 0;
         case WM_SETTINGCHANGE:
+            if (w_param != SPI_SETNONCLIENTMETRICS) {
+                return 0;
+            }
+            [[fallthrough]];
         case WM_FONTCHANGE:
-            UpdateUiFont(GetDpiForWindow(hwnd_));
+            UpdateUiFont(GetDpiForWindow(hwnd_), false);
             LayoutControls();
             return 0;
         case WM_CONTEXTMENU:
@@ -1757,16 +1918,31 @@ private:
                 LVHITTESTINFO hit{};
                 hit.pt = client_point;
                 const int item = ListView_SubItemHitTest(results_, &hit);
-                if (item >= 0 && static_cast<std::size_t>(item) < result_display_rows_.size()) {
-                    const ResultDisplayRow& row = result_display_rows_[static_cast<std::size_t>(item)];
-                    if (row.kind == ResultRowKind::File) {
+                if (item >= 0) {
+                    if (const auto resolved = TryResolveDisplayRow(static_cast<std::size_t>(item));
+                        resolved.has_value() && resolved->row->kind == ResultRowKind::File) {
                         ShowResultFileContextMenu(
-                            result_groups_[row.group_index]->files[row.file_index].path,
+                            resolved->group->files[resolved->row->file_index].path,
                             client_point);
                         return 0;
                     }
                 }
                 return 0;
+            }
+            break;
+        case WM_INITMENUPOPUP:
+        case WM_DRAWITEM:
+        case WM_MEASUREITEM:
+            if (active_context_menu3_ != nullptr) {
+                LRESULT menu_result = 0;
+                if (SUCCEEDED(active_context_menu3_->HandleMenuMsg2(
+                        message, w_param, l_param, &menu_result))) {
+                    return menu_result;
+                }
+            } else if (active_context_menu2_ != nullptr) {
+                if (SUCCEEDED(active_context_menu2_->HandleMenuMsg(message, w_param, l_param))) {
+                    return message == WM_INITMENUPOPUP ? 0 : TRUE;
+                }
             }
             break;
         case WM_COMMAND:
@@ -1779,20 +1955,6 @@ private:
             return reinterpret_cast<LRESULT>(GetSysColorBrush(COLOR_WINDOW));
         case WM_CTLCOLORBTN:
             return reinterpret_cast<LRESULT>(GetSysColorBrush(COLOR_WINDOW));
-        case WM_KEYDOWN:
-            if (w_param == VK_F5) {
-                StartScan();
-                return 0;
-            }
-            if (w_param == VK_F6) {
-                TogglePause();
-                return 0;
-            }
-            if (w_param == VK_ESCAPE) {
-                StopScan();
-                return 0;
-            }
-            break;
         case kScanEventMessage:
             DrainPendingScanEvents();
             return 0;
@@ -1856,9 +2018,10 @@ private:
             StopSessionAndDiscardPendingEvents();
             ShutdownPreviewWorker();
             DiscardPendingPreviewMessages();
-            if (ui_font_ != nullptr) {
-                DeleteObject(ui_font_);
-                ui_font_ = nullptr;
+            DiscardPendingRangeEditorMessages();
+            if (button_theme_ != nullptr) {
+                CloseThemeData(button_theme_);
+                button_theme_ = nullptr;
             }
             PostQuitMessage(0);
             return 0;
@@ -1869,7 +2032,8 @@ private:
     }
 
     [[nodiscard]] bool CreateControls() {
-        UpdateUiFont(GetDpiForWindow(hwnd_));
+        current_dpi_ = GetDpiForWindow(hwnd_);
+        UpdateUiFont(current_dpi_, false);
         WNDCLASSEXW preview_class{};
         preview_class.cbSize = sizeof(preview_class);
         preview_class.style = 0;
@@ -1965,6 +2129,24 @@ private:
             BS_AUTOCHECKBOX | WS_TABSTOP,
             kControlMatchFileName);
 
+        for (const HWND required : {
+                 scope_label_,
+                 scope_combo_,
+                 scope_path_,
+                 browse_button_,
+                 edit_range_button_,
+                 minimum_size_label_,
+                 minimum_size_combo_,
+                 scan_order_label_,
+                 scan_order_combo_,
+                 verification_label_,
+                 verification_combo_,
+                 match_file_name_}) {
+            if (required == nullptr) {
+                return false;
+            }
+        }
+
         results_ = CreateWindowExW(
             WS_EX_CLIENTEDGE,
             WC_LISTVIEWW,
@@ -1988,6 +2170,7 @@ private:
         // Keep the control native, but select the Explorer theme subclass so
         // its list and header follow the current Windows visual style.
         SetWindowTheme(results_, L"Explorer", nullptr);
+        ReopenButtonTheme();
         for (int index = 0; index < static_cast<int>(std::size(kResultColumns)); ++index) {
             AddResultColumn(index, kResultColumns[index]);
         }
@@ -2276,7 +2459,38 @@ private:
         }
     }
 
-    void UpdateUiFont(const UINT dpi) {
+    void ReopenButtonTheme() {
+        if (button_theme_ != nullptr) {
+            CloseThemeData(button_theme_);
+            button_theme_ = nullptr;
+        }
+        if (results_ != nullptr) {
+            button_theme_ = OpenThemeData(results_, L"Button");
+        }
+    }
+
+    void ScaleResultColumnWidths(const UINT old_dpi, const UINT new_dpi) const {
+        if (results_ == nullptr || old_dpi == 0U || new_dpi == 0U || old_dpi == new_dpi) {
+            return;
+        }
+        for (int index = 0; index < static_cast<int>(std::size(kResultColumns)); ++index) {
+            const bool visible = index < static_cast<int>(result_column_visible_.size())
+                ? result_column_visible_[static_cast<std::size_t>(index)]
+                : true;
+            if (!visible) {
+                continue;
+            }
+            const int current_width = ListView_GetColumnWidth(results_, index);
+            if (current_width > 0) {
+                ListView_SetColumnWidth(
+                    results_,
+                    index,
+                    (std::max)(1, MulDiv(current_width, static_cast<int>(new_dpi), static_cast<int>(old_dpi))));
+            }
+        }
+    }
+
+    void UpdateUiFont(const UINT dpi, const bool reset_column_widths = true) {
         NONCLIENTMETRICSW non_client_metrics{};
         non_client_metrics.cbSize = sizeof(non_client_metrics);
         if (SystemParametersInfoForDpi(
@@ -2294,7 +2508,9 @@ private:
         const HFONT previous = ui_font_;
         ui_font_ = replacement;
         ApplyUiFontToControls();
-        UpdateResultColumnWidths(dpi);
+        if (reset_column_widths) {
+            UpdateResultColumnWidths(dpi);
+        }
         if (previous != nullptr) {
             DeleteObject(previous);
         }
@@ -2343,196 +2559,6 @@ private:
         // The list view reserves one additional device pixel for its own
         // left edge; retain that physical pixel after DPI scaling.
         return ScaleForDpi(2, dpi) + 1;
-    }
-
-    void RebuildResultStateImageList(const UINT dpi) {
-        if (results_ == nullptr) {
-            return;
-        }
-        if (result_state_images_ != nullptr) {
-            ListView_SetImageList(results_, nullptr, LVSIL_STATE);
-            ImageList_Destroy(result_state_images_);
-            result_state_images_ = nullptr;
-        }
-
-        const int side = ResultCheckboxSide(dpi);
-        if (side <= 0) {
-            return;
-        }
-        HIMAGELIST image_list = ImageList_Create(side, side, ILC_COLOR32 | ILC_MASK, 3, 0);
-        if (image_list == nullptr) {
-            return;
-        }
-
-        // Render the theme twice: the first bitmap keeps the actual themed
-        // colors, while the second uses a sentinel background to identify
-        // untouched pixels for the image-list mask. A white color key is not
-        // safe here because the checked and mixed checkbox glyphs themselves
-        // contain white pixels.
-        constexpr std::uint32_t kProbeColor = 0x00FF00FFU;
-        const std::uint32_t canvas_color = static_cast<std::uint32_t>(GetSysColor(COLOR_WINDOW));
-        const auto create_canvas = [side](
-                                        const std::uint32_t fill_color,
-                                        const HDC device_context,
-                                        void*& pixels) -> HBITMAP {
-            BITMAPINFO bitmap_info{};
-            bitmap_info.bmiHeader.biSize = sizeof(bitmap_info.bmiHeader);
-            bitmap_info.bmiHeader.biWidth = side;
-            bitmap_info.bmiHeader.biHeight = -side;
-            bitmap_info.bmiHeader.biPlanes = 1;
-            bitmap_info.bmiHeader.biBitCount = 32;
-            bitmap_info.bmiHeader.biCompression = BI_RGB;
-            HBITMAP bitmap = CreateDIBSection(
-                device_context,
-                &bitmap_info,
-                DIB_RGB_COLORS,
-                &pixels,
-                nullptr,
-                0);
-            if (bitmap != nullptr && pixels != nullptr) {
-                const std::size_t pixel_count = static_cast<std::size_t>(side) * static_cast<std::size_t>(side);
-                std::fill_n(static_cast<std::uint32_t*>(pixels), pixel_count, fill_color);
-            }
-            return bitmap;
-        };
-
-        HTHEME theme = OpenThemeData(results_, L"Button");
-        bool success = true;
-        for (const int state : {CBS_UNCHECKEDNORMAL, CBS_MIXEDNORMAL, CBS_CHECKEDNORMAL}) {
-            HDC color_context = CreateCompatibleDC(nullptr);
-            HDC probe_context = CreateCompatibleDC(nullptr);
-            if (color_context == nullptr || probe_context == nullptr) {
-                if (color_context != nullptr) {
-                    DeleteDC(color_context);
-                }
-                if (probe_context != nullptr) {
-                    DeleteDC(probe_context);
-                }
-                success = false;
-                break;
-            }
-            void* color_pixels = nullptr;
-            void* probe_pixels = nullptr;
-            HBITMAP color_bitmap = create_canvas(canvas_color, color_context, color_pixels);
-            HBITMAP probe_bitmap = create_canvas(kProbeColor, probe_context, probe_pixels);
-            if (color_bitmap == nullptr || color_pixels == nullptr ||
-                probe_bitmap == nullptr || probe_pixels == nullptr) {
-                if (color_bitmap != nullptr) {
-                    DeleteObject(color_bitmap);
-                }
-                if (probe_bitmap != nullptr) {
-                    DeleteObject(probe_bitmap);
-                }
-                DeleteDC(color_context);
-                DeleteDC(probe_context);
-                success = false;
-                break;
-            }
-            const HGDIOBJ previous_color_bitmap = SelectObject(color_context, color_bitmap);
-            const HGDIOBJ previous_probe_bitmap = SelectObject(probe_context, probe_bitmap);
-            RECT bounds{0, 0, side, side};
-            bool theme_drawn = false;
-            if (theme != nullptr) {
-                const HRESULT color_result = DrawThemeBackground(
-                    theme,
-                    color_context,
-                    BP_CHECKBOX,
-                    state,
-                    &bounds,
-                    nullptr);
-                const HRESULT probe_result = DrawThemeBackground(
-                    theme,
-                    probe_context,
-                    BP_CHECKBOX,
-                    state,
-                    &bounds,
-                    nullptr);
-                theme_drawn = SUCCEEDED(color_result) && SUCCEEDED(probe_result);
-            }
-            if (!theme_drawn) {
-                const std::size_t pixel_count = static_cast<std::size_t>(side) * static_cast<std::size_t>(side);
-                std::fill_n(static_cast<std::uint32_t*>(color_pixels), pixel_count, canvas_color);
-                std::fill_n(static_cast<std::uint32_t*>(probe_pixels), pixel_count, kProbeColor);
-                UINT frame_state = state == CBS_MIXEDNORMAL ? DFCS_BUTTON3STATE : DFCS_BUTTONCHECK;
-                if (state == CBS_CHECKEDNORMAL) {
-                    frame_state |= DFCS_CHECKED;
-                }
-                DrawFrameControl(color_context, &bounds, DFC_BUTTON, frame_state);
-                DrawFrameControl(probe_context, &bounds, DFC_BUTTON, frame_state);
-            }
-            const std::size_t pixel_count = static_cast<std::size_t>(side) * static_cast<std::size_t>(side);
-            auto* color_values = static_cast<std::uint32_t*>(color_pixels);
-            const auto* probe_values = static_cast<const std::uint32_t*>(probe_pixels);
-            const int mask_stride = ((side + 31) / 32) * 4;
-            BITMAPINFO mask_info{};
-            mask_info.bmiHeader.biSize = sizeof(mask_info.bmiHeader);
-            mask_info.bmiHeader.biWidth = side;
-            mask_info.bmiHeader.biHeight = -side;
-            mask_info.bmiHeader.biPlanes = 1;
-            mask_info.bmiHeader.biBitCount = 1;
-            mask_info.bmiHeader.biCompression = BI_RGB;
-            void* mask_pixels = nullptr;
-            HBITMAP mask_bitmap = CreateDIBSection(
-                color_context,
-                &mask_info,
-                DIB_RGB_COLORS,
-                &mask_pixels,
-                nullptr,
-                0);
-            if (mask_bitmap == nullptr || mask_pixels == nullptr) {
-                SelectObject(color_context, previous_color_bitmap);
-                SelectObject(probe_context, previous_probe_bitmap);
-                DeleteObject(color_bitmap);
-                DeleteObject(probe_bitmap);
-                if (mask_bitmap != nullptr) {
-                    DeleteObject(mask_bitmap);
-                }
-                DeleteDC(color_context);
-                DeleteDC(probe_context);
-                success = false;
-                break;
-            }
-            std::fill_n(
-                static_cast<std::uint8_t*>(mask_pixels),
-                static_cast<std::size_t>(mask_stride) * static_cast<std::size_t>(side),
-                static_cast<std::uint8_t>(0xFFU));
-            const std::uint32_t probe_rgb = kProbeColor & 0x00FFFFFFU;
-            for (int y = 0; y < side; ++y) {
-                auto* mask_row = static_cast<std::uint8_t*>(mask_pixels) + y * mask_stride;
-                for (int x = 0; x < side; ++x) {
-                    if ((probe_values[static_cast<std::size_t>(y) * static_cast<std::size_t>(side) +
-                                      static_cast<std::size_t>(x)] & 0x00FFFFFFU) != probe_rgb) {
-                        // A zero mask bit keeps the corresponding image pixel;
-                        // untouched sentinel pixels remain transparent.
-                        mask_row[x / 8] &= static_cast<std::uint8_t>(~(0x80U >> (x % 8)));
-                    }
-                }
-            }
-            for (std::size_t index = 0U; index < pixel_count; ++index) {
-                color_values[index] = (color_values[index] & 0x00FFFFFFU) | 0xFF000000U;
-            }
-            SelectObject(color_context, previous_color_bitmap);
-            SelectObject(probe_context, previous_probe_bitmap);
-            const int added = ImageList_Add(image_list, color_bitmap, mask_bitmap);
-            DeleteObject(mask_bitmap);
-            DeleteObject(color_bitmap);
-            DeleteObject(probe_bitmap);
-            DeleteDC(color_context);
-            DeleteDC(probe_context);
-            if (added < 0) {
-                success = false;
-                break;
-            }
-        }
-        if (theme != nullptr) {
-            CloseThemeData(theme);
-        }
-        if (!success) {
-            ImageList_Destroy(image_list);
-            return;
-        }
-        result_state_images_ = image_list;
-        ListView_SetImageList(results_, result_state_images_, LVSIL_STATE);
     }
 
     static void SetComboBoxSelectionHeight(const HWND combo_box, const int height, const UINT dpi) {
@@ -2765,7 +2791,8 @@ private:
             }
             return;
         case kControlScopePath:
-            if (SendMessageW(scope_combo_, CB_GETCURSEL, 0, 0) == 2) {
+            if ((notification == CBN_SELCHANGE || notification == CBN_EDITCHANGE) &&
+                SendMessageW(scope_combo_, CB_GETCURSEL, 0, 0) == 2) {
                 UpdateCustomRangeSummary();
             }
             return;
@@ -2818,11 +2845,6 @@ private:
         if (path.empty() || side <= 0) {
             return nullptr;
         }
-        const HRESULT com_result = CoInitializeEx(nullptr, COINIT_APARTMENTTHREADED);
-        const bool uninitialize_com = SUCCEEDED(com_result);
-        if (FAILED(com_result) && com_result != RPC_E_CHANGED_MODE) {
-            return nullptr;
-        }
 
         IShellItem* shell_item = nullptr;
         IShellItemImageFactory* image_factory = nullptr;
@@ -2833,9 +2855,6 @@ private:
             }
             if (shell_item != nullptr) {
                 shell_item->Release();
-            }
-            if (uninitialize_com) {
-                CoUninitialize();
             }
         };
 
@@ -3033,6 +3052,10 @@ private:
             return;
         }
         preview_worker_ = std::jthread([this](const std::stop_token stop_token) {
+            const ScopedComSta com;
+            if (!com.Succeeded()) {
+                return;
+            }
             while (!stop_token.stop_requested()) {
                 PreviewRequest request{};
                 {
@@ -3192,18 +3215,22 @@ private:
 
         POINT screen_point = client_point;
         ClientToScreen(results_, &screen_point);
-        const HRESULT com_result = CoInitializeEx(nullptr, COINIT_APARTMENTTHREADED);
-        const bool uninitialize_com = SUCCEEDED(com_result);
-        if (FAILED(com_result) && com_result != RPC_E_CHANGED_MODE) {
-            SetStatus(FormatText(TextId::GuiOpenContextMenuInitFailedTemplate, {path.native()}));
-            return;
-        }
 
         PIDLIST_ABSOLUTE item_id_list = nullptr;
         IShellFolder* parent_folder = nullptr;
         IContextMenu* context_menu = nullptr;
+        IContextMenu2* context_menu2 = nullptr;
+        IContextMenu3* context_menu3 = nullptr;
         HMENU popup_menu = nullptr;
         const auto cleanup = [&] {
+            active_context_menu2_ = nullptr;
+            active_context_menu3_ = nullptr;
+            if (context_menu3 != nullptr) {
+                context_menu3->Release();
+            }
+            if (context_menu2 != nullptr) {
+                context_menu2->Release();
+            }
             if (context_menu != nullptr) {
                 context_menu->Release();
             }
@@ -3215,9 +3242,6 @@ private:
             }
             if (item_id_list != nullptr) {
                 CoTaskMemFree(item_id_list);
-            }
-            if (uninitialize_com) {
-                CoUninitialize();
             }
         };
 
@@ -3261,6 +3285,11 @@ private:
             kResultContextOpenPath,
             Text(TextId::GuiContextMenuOpenPath));
         InsertMenuW(popup_menu, 1, MF_BYPOSITION | MF_SEPARATOR, 0, nullptr);
+        if (SUCCEEDED(context_menu->QueryInterface(IID_PPV_ARGS(&context_menu3)))) {
+            active_context_menu3_ = context_menu3;
+        } else if (SUCCEEDED(context_menu->QueryInterface(IID_PPV_ARGS(&context_menu2)))) {
+            active_context_menu2_ = context_menu2;
+        }
         const UINT selected_command = TrackPopupMenu(
             popup_menu,
             TPM_RETURNCMD | TPM_RIGHTBUTTON,
@@ -3269,6 +3298,8 @@ private:
             0,
             hwnd_,
             nullptr);
+        active_context_menu2_ = nullptr;
+        active_context_menu3_ = nullptr;
         if (selected_command == kResultContextOpenPath) {
             OpenResultPath(path);
         } else if (selected_command != 0U) {
@@ -3284,18 +3315,35 @@ private:
         cleanup();
     }
 
+    struct ResolvedResultRow final {
+        const ResultDisplayRow* row{};
+        const DuplicateGroup* group{};
+    };
+
+    [[nodiscard]] std::optional<ResolvedResultRow> TryResolveDisplayRow(const std::size_t row_index) const {
+        if (row_index >= result_display_rows_.size()) {
+            return std::nullopt;
+        }
+        const ResultDisplayRow& row = result_display_rows_[row_index];
+        if (row.group_index >= result_groups_.size() ||
+            row.group_index >= result_file_checked_.size() ||
+            row.group_index >= result_group_expanded_.size() ||
+            !result_groups_[row.group_index]) {
+            return std::nullopt;
+        }
+        const DuplicateGroup* group = result_groups_[row.group_index].get();
+        if (row.kind == ResultRowKind::File && row.file_index >= group->files.size()) {
+            return std::nullopt;
+        }
+        return ResolvedResultRow{&row, group};
+    }
+
     LRESULT HandleNotify(const NMHDR* notification) {
         if (notification == nullptr) {
             return 0;
         }
         const HWND result_header = results_ != nullptr ? ListView_GetHeader(results_) : nullptr;
         if (result_header != nullptr && notification->hwndFrom == result_header) {
-            if (notification->code == NM_RCLICK) {
-                POINT screen_point{};
-                GetCursorPos(&screen_point);
-                ShowResultColumnContextMenu(screen_point);
-                return 0;
-            }
             if (notification->code == HDN_ITEMCLICKW || notification->code == HDN_ITEMCLICKA) {
                 const auto* header = reinterpret_cast<const NMHEADERW*>(notification);
                 if (header->iItem == 0) {
@@ -3344,7 +3392,7 @@ private:
             }
             return 0;
         }
-        if (notification->code == NM_KEYDOWN) {
+        if (notification->code == LVN_KEYDOWN) {
             const auto* key = reinterpret_cast<const NMLVKEYDOWN*>(notification);
             if (key->wVKey == VK_SPACE) {
                 const int selected = ListView_GetNextItem(results_, -1, LVNI_SELECTED);
@@ -3355,34 +3403,26 @@ private:
             }
             return 0;
         }
-        if (notification->code == NM_RCLICK) {
-            const auto* activated = reinterpret_cast<const NMITEMACTIVATE*>(notification);
-            if (activated->iItem >= 0 && static_cast<std::size_t>(activated->iItem) < result_display_rows_.size()) {
-                const ResultDisplayRow& row = result_display_rows_[static_cast<std::size_t>(activated->iItem)];
-                if (row.kind == ResultRowKind::File) {
-                    ShowResultFileContextMenu(
-                        result_groups_[row.group_index]->files[row.file_index].path,
-                        activated->ptAction);
-                }
-            }
-            return 0;
-        }
         if (notification->code == NM_DBLCLK) {
             const auto* activated = reinterpret_cast<const NMITEMACTIVATE*>(notification);
-            if (activated->iItem >= 0 && static_cast<std::size_t>(activated->iItem) < result_display_rows_.size()) {
-                const ResultDisplayRow& row = result_display_rows_[static_cast<std::size_t>(activated->iItem)];
-                if (row.kind == ResultRowKind::Group) {
-                    result_group_expanded_[row.group_index] = !result_group_expanded_[row.group_index];
-                    RebuildResultDisplayRows();
-                } else {
-                    const std::filesystem::path path = result_groups_[row.group_index]->files[row.file_index].path;
-                    LVHITTESTINFO hit{};
-                    hit.pt = activated->ptAction;
-                    ListView_SubItemHitTest(results_, &hit);
-                    if (hit.iItem == activated->iItem && hit.iSubItem == 2) {
-                        OpenResultPath(path);
+            if (activated->iItem >= 0) {
+                if (const auto resolved = TryResolveDisplayRow(static_cast<std::size_t>(activated->iItem));
+                    resolved.has_value()) {
+                    if (resolved->row->kind == ResultRowKind::Group) {
+                        result_group_expanded_[resolved->row->group_index] =
+                            !result_group_expanded_[resolved->row->group_index];
+                        RebuildResultDisplayRows();
                     } else {
-                        OpenResultFile(path);
+                        const std::filesystem::path path =
+                            resolved->group->files[resolved->row->file_index].path;
+                        LVHITTESTINFO hit{};
+                        hit.pt = activated->ptAction;
+                        ListView_SubItemHitTest(results_, &hit);
+                        if (hit.iItem == activated->iItem && hit.iSubItem == 2) {
+                            OpenResultPath(path);
+                        } else {
+                            OpenResultFile(path);
+                        }
                     }
                 }
             }
@@ -3393,19 +3433,17 @@ private:
         }
         auto* display = reinterpret_cast<NMLVDISPINFOW*>(const_cast<NMHDR*>(notification));
         if (display->item.iItem < 0 ||
-            static_cast<std::size_t>(display->item.iItem) >= result_display_rows_.size()) {
+            (display->item.mask & LVIF_TEXT) == 0U ||
+            display->item.pszText == nullptr ||
+            display->item.cchTextMax <= 0) {
             return 0;
         }
-        const ResultDisplayRow& row = result_display_rows_[static_cast<std::size_t>(display->item.iItem)];
-        if (row.group_index >= result_groups_.size() ||
-            row.group_index >= result_file_checked_.size() ||
-            !result_groups_[row.group_index]) {
+        const auto resolved = TryResolveDisplayRow(static_cast<std::size_t>(display->item.iItem));
+        if (!resolved.has_value()) {
             return 0;
         }
-        const DuplicateGroup& group = *result_groups_[row.group_index];
-        if ((display->item.mask & LVIF_TEXT) == 0U) {
-            return 0;
-        }
+        const ResultDisplayRow& row = *resolved->row;
+        const DuplicateGroup& group = *resolved->group;
         std::wstring text;
         if (row.kind == ResultRowKind::File) {
             const FileMetadata& file = group.files[row.file_index];
@@ -3447,9 +3485,13 @@ private:
                 text += group.files.front().path.filename().native();
             }
             break;
-        case 2:
-            text = GroupDriveSummary(group);
+        case 2: {
+            const auto summary_it = result_group_drive_summaries_.find(group.id);
+            text = summary_it != result_group_drive_summaries_.end()
+                ? summary_it->second
+                : GroupDriveSummary(group);
             break;
+        }
         case 3:
             text = FormatByteCount(group.file_size);
             break;
@@ -3457,7 +3499,9 @@ private:
             text = std::to_wstring(group.files.size());
             break;
         case 5:
-            text = FormatByteCount(group.file_size * static_cast<std::uint64_t>(group.files.size()));
+            text = FormatByteCount(SaturatingMultiply(
+                group.file_size,
+                static_cast<std::uint64_t>(group.files.size())));
             break;
         case 6:
             switch (group.verification) {
@@ -3534,8 +3578,6 @@ private:
 
     void RebuildResultDisplayRows() {
         const std::optional<ResultSelectionKey> previous_selection = CurrentResultSelectionKey();
-        const std::size_t previous_row_count = result_display_rows_.size();
-        const std::size_t previous_group_count = result_groups_.size();
         rebuilding_result_rows_ = true;
         result_display_rows_.clear();
         for (std::size_t group_index = 0U; group_index < result_groups_.size(); ++group_index) {
@@ -3553,6 +3595,7 @@ private:
             static_cast<std::size_t>((std::numeric_limits<int>::max)())));
         ListView_SetItemCountEx(results_, item_count, LVSICF_NOINVALIDATEALL | LVSICF_NOSCROLL);
         ApplyResultCheckStates();
+        ListView_SetItemState(results_, -1, 0, LVIS_SELECTED | LVIS_FOCUSED);
         if (const std::optional<std::size_t> restored_row = FindResultRow(previous_selection);
             restored_row.has_value()) {
             ListView_SetItemState(
@@ -3561,24 +3604,7 @@ private:
                 LVIS_SELECTED | LVIS_FOCUSED,
                 LVIS_SELECTED | LVIS_FOCUSED);
         }
-        if (previous_row_count > 0U && result_groups_.size() > previous_group_count &&
-            item_count >= static_cast<int>(previous_row_count)) {
-            RECT appended_rows{};
-            if (ListView_GetItemRect(
-                    results_,
-                    static_cast<int>(previous_row_count),
-                    &appended_rows,
-                    LVIR_BOUNDS) != FALSE) {
-                RECT client{};
-                GetClientRect(results_, &client);
-                appended_rows.bottom = client.bottom;
-                InvalidateRect(results_, &appended_rows, FALSE);
-            } else {
-                InvalidateRect(results_, nullptr, FALSE);
-            }
-        } else {
-            InvalidateRect(results_, nullptr, FALSE);
-        }
+        InvalidateRect(results_, nullptr, FALSE);
         rebuilding_result_rows_ = false;
         UpdatePreviewFromSelection();
     }
@@ -3605,19 +3631,12 @@ private:
     }
 
     [[nodiscard]] ResultCheckState ResultHeaderCheckState() const {
-        if (result_groups_.empty()) {
+        if (result_groups_.empty() || cached_selected_groups_ == 0U) {
             return ResultCheckState::Unchecked;
         }
-        std::size_t selected_groups{};
-        for (const std::vector<bool>& checked : result_file_checked_) {
-            if (std::any_of(checked.begin(), checked.end(), [](const bool value) { return value; })) {
-                ++selected_groups;
-            }
-        }
-        if (selected_groups == 0U) {
-            return ResultCheckState::Unchecked;
-        }
-        return selected_groups == result_groups_.size() ? ResultCheckState::Checked : ResultCheckState::Mixed;
+        return cached_selected_groups_ == result_groups_.size()
+            ? ResultCheckState::Checked
+            : ResultCheckState::Mixed;
     }
 
     void ToggleAllResultFiles() {
@@ -3633,6 +3652,7 @@ private:
                 continue;
             }
         }
+        RecomputeCachedTotals();
         ApplyResultCheckStates();
         RefreshSelectionUi();
     }
@@ -3656,12 +3676,9 @@ private:
             &cell)) {
             return;
         }
-        HTHEME theme = OpenThemeData(results_, L"Button");
+        HTHEME theme = button_theme_;
         const int side = ResultCheckboxSide(dpi, theme, custom.nmcd.hdc);
         if (side <= 2 || cell.right - cell.left < side || cell.bottom - cell.top < side) {
-            if (theme != nullptr) {
-                CloseThemeData(theme);
-            }
             return;
         }
         RECT box{
@@ -3673,13 +3690,9 @@ private:
             box.left = cell.right - side;
             box.right = cell.right;
         }
-        if (theme != nullptr) {
-            const HRESULT draw_result =
-                DrawThemeBackground(theme, custom.nmcd.hdc, BP_CHECKBOX, state, &box, nullptr);
-            CloseThemeData(theme);
-            if (SUCCEEDED(draw_result)) {
-                return;
-            }
+        if (theme != nullptr &&
+            SUCCEEDED(DrawThemeBackground(theme, custom.nmcd.hdc, BP_CHECKBOX, state, &box, nullptr))) {
+            return;
         }
         UINT frame_state = check_state == ResultCheckState::Mixed ? DFCS_BUTTON3STATE : DFCS_BUTTONCHECK;
         if (check_state == ResultCheckState::Checked) {
@@ -3699,23 +3712,17 @@ private:
         const int state = check_state == ResultCheckState::Unchecked
             ? CBS_UNCHECKEDNORMAL
             : check_state == ResultCheckState::Mixed ? CBS_MIXEDNORMAL : CBS_CHECKEDNORMAL;
-        HTHEME theme = OpenThemeData(results_, L"Button");
+        HTHEME theme = button_theme_;
         const int side = ResultCheckboxSide(dpi, theme, hdc);
         if (side <= 2 || width < side || height < side) {
-            if (theme != nullptr) {
-                CloseThemeData(theme);
-            }
             return;
         }
         const int left = item_rect.left + ResultCheckboxLeftInset(dpi);
         const int top = item_rect.top + (height - side) / 2;
         RECT box{left, top, left + side, top + side};
-        if (theme != nullptr) {
-            const HRESULT draw_result = DrawThemeBackground(theme, hdc, BP_CHECKBOX, state, &box, nullptr);
-            CloseThemeData(theme);
-            if (SUCCEEDED(draw_result)) {
-                return;
-            }
+        if (theme != nullptr &&
+            SUCCEEDED(DrawThemeBackground(theme, hdc, BP_CHECKBOX, state, &box, nullptr))) {
+            return;
         }
         UINT frame_state = check_state == ResultCheckState::Mixed ? DFCS_BUTTON3STATE : DFCS_BUTTONCHECK;
         if (check_state == ResultCheckState::Checked) {
@@ -3731,6 +3738,9 @@ private:
         const LPARAM l_param,
         const UINT_PTR subclass_id,
         const DWORD_PTR reference_data) {
+        if (message == WM_NCDESTROY) {
+            RemoveWindowSubclass(header, ResultHeaderSubclassProcedure, subclass_id);
+        }
         const LRESULT result = DefSubclassProc(header, message, w_param, l_param);
         auto* self = reinterpret_cast<MainWindow*>(reference_data);
         if (self == nullptr || (message != WM_PAINT && message != WM_PRINTCLIENT)) {
@@ -3770,35 +3780,35 @@ private:
     }
 
     void SetResultRowChecked(const std::size_t row_index, const bool checked) {
-        const ResultDisplayRow& row = result_display_rows_[row_index];
+        const auto resolved = TryResolveDisplayRow(row_index);
+        if (!resolved.has_value()) {
+            return;
+        }
+        const ResultDisplayRow& row = *resolved->row;
+        const DuplicateGroup& group = *resolved->group;
         std::vector<bool>& group_checked = result_file_checked_[row.group_index];
         if (row.kind == ResultRowKind::Group) {
-            if (!ApplyCleanupGroupSelection(
-                    *result_groups_[row.group_index],
-                    checked,
-                    group_checked)) {
+            if (!ApplyCleanupGroupSelection(group, checked, group_checked)) {
                 return;
             }
-        } else if (!TrySetCleanupFileSelection(
-                       *result_groups_[row.group_index],
-                       group_checked,
-                       row.file_index,
-                       checked)) {
+        } else if (!TrySetCleanupFileSelection(group, group_checked, row.file_index, checked)) {
             if (checked) {
                 SetStatus(Text(TextId::GuiSelectionConstraint));
                 ApplyResultCheckStates();
                 return;
             }
         }
+        RecomputeCachedTotals();
         ApplyResultCheckStates();
         RefreshSelectionUi();
     }
 
     void ToggleResultRowChecked(const std::size_t row_index) {
-        if (row_index >= result_display_rows_.size()) {
+        const auto resolved = TryResolveDisplayRow(row_index);
+        if (!resolved.has_value()) {
             return;
         }
-        const ResultDisplayRow& row = result_display_rows_[row_index];
+        const ResultDisplayRow& row = *resolved->row;
         if (row.kind == ResultRowKind::Group) {
             const std::vector<bool>& group_checked = result_file_checked_[row.group_index];
             const bool any_checked = std::any_of(
@@ -3812,12 +3822,7 @@ private:
     }
 
     [[nodiscard]] bool HasCheckedResultFiles() const {
-        return std::any_of(
-            result_file_checked_.begin(),
-            result_file_checked_.end(),
-            [](const std::vector<bool>& checked) {
-                return std::any_of(checked.begin(), checked.end(), [](const bool value) { return value; });
-            });
+        return cached_selected_files_ > 0U;
     }
 
     void RefreshSelectionUi() {
@@ -3888,7 +3893,6 @@ private:
         cleanup_results_ = nullptr;
         auto* history = new CleanupResultsWindow(hwnd_, cleanup_history_entries_, cleanup_history_summary_);
         if (!history->Create()) {
-            delete history;
             MessageBoxW(
                 hwnd_,
                 Text(TextId::GuiCleanupResultsCreateFailed),
@@ -3934,6 +3938,8 @@ private:
         }
         if (!plan.group || plan.group->files.size() < 2U || plan.target_indices.empty() ||
             plan.retained_index >= plan.group->files.size()) {
+            queued_cleanup_plans_.clear();
+            UpdateCleanupCommand();
             MessageBoxW(
                 hwnd_,
                 Text(TextId::GuiCleanupPlanIncomplete),
@@ -3952,6 +3958,8 @@ private:
                 ? MakeRecycleBinCleanupItem(*plan.group, target_index, plan.retained_index)
                 : MakeUserSelectedRecycleBinCleanupItem(*plan.group, target_index, plan.retained_index);
             if (!item.has_value()) {
+                queued_cleanup_plans_.clear();
+                UpdateCleanupCommand();
                 MessageBoxW(
                     hwnd_,
                     Text(TextId::GuiCleanupPlanFailed),
@@ -4120,6 +4128,7 @@ private:
                 // virtual list keeps its own row descriptors, so rebuild them
                 // before the next paint/dispinfo request can use a stale group
                 // index.
+                RecomputeCachedTotals();
                 RebuildResultDisplayRows();
                 SetStatus(FormatText(
                     TextId::GuiCleanupItemMovedTemplate,
@@ -4152,56 +4161,50 @@ private:
         UpdateCleanupCommand();
     }
 
-    [[nodiscard]] ResultTotals DisplayedResultTotals() const {
-        ResultTotals totals{};
-        for (const std::shared_ptr<const DuplicateGroup>& group : result_groups_) {
+    void RecomputeCachedTotals() {
+        cached_total_files_ = 0U;
+        cached_total_bytes_ = 0U;
+        cached_selected_groups_ = 0U;
+        cached_selected_files_ = 0U;
+        cached_selected_bytes_ = 0U;
+        for (std::size_t group_index = 0U; group_index < result_groups_.size(); ++group_index) {
+            const std::shared_ptr<const DuplicateGroup>& group = result_groups_[group_index];
             if (!group) {
                 continue;
             }
-            if (totals.groups != (std::numeric_limits<std::size_t>::max)()) {
-                ++totals.groups;
-            }
-            for (const FileMetadata& file : group->files) {
-                totals.bytes = SaturatingAdd(totals.bytes, file.size);
-                if (totals.files != (std::numeric_limits<std::size_t>::max)()) {
-                    ++totals.files;
+            const std::size_t file_count = group->files.size();
+            cached_total_files_ += file_count;
+            cached_total_bytes_ = SaturatingAdd(
+                cached_total_bytes_,
+                SaturatingMultiply(group->file_size, static_cast<std::uint64_t>(file_count)));
+            if (group_index < result_file_checked_.size()) {
+                const std::vector<bool>& checked = result_file_checked_[group_index];
+                const std::size_t bound = (std::min)(checked.size(), file_count);
+                std::size_t group_selected_count = 0U;
+                for (std::size_t file_index = 0U; file_index < bound; ++file_index) {
+                    if (checked[file_index]) {
+                        ++group_selected_count;
+                        cached_selected_bytes_ = SaturatingAdd(cached_selected_bytes_, group->file_size);
+                    }
+                }
+                if (group_selected_count > 0U) {
+                    ++cached_selected_groups_;
+                    cached_selected_files_ += group_selected_count;
                 }
             }
         }
-        return totals;
+    }
+
+    [[nodiscard]] ResultTotals DisplayedResultTotals() const {
+        return {result_groups_.size(), cached_total_files_, cached_total_bytes_};
     }
 
     [[nodiscard]] std::size_t SelectedGroupCount() const {
-        std::size_t count{};
-        for (const std::vector<bool>& checked : result_file_checked_) {
-            if (std::any_of(checked.begin(), checked.end(), [](const bool value) { return value; }) &&
-                count != (std::numeric_limits<std::size_t>::max)()) {
-                ++count;
-            }
-        }
-        return count;
+        return cached_selected_groups_;
     }
 
     [[nodiscard]] SelectedFileSummary SelectedFileTotals() const {
-        SelectedFileSummary summary{};
-        for (std::size_t group_index = 0U; group_index < result_groups_.size(); ++group_index) {
-            if (group_index >= result_file_checked_.size() || !result_groups_[group_index]) {
-                continue;
-            }
-            const std::vector<bool>& checked = result_file_checked_[group_index];
-            const std::vector<FileMetadata>& files = result_groups_[group_index]->files;
-            const std::size_t count = (std::min)(checked.size(), files.size());
-            for (std::size_t file_index = 0U; file_index < count; ++file_index) {
-                if (!checked[file_index]) {
-                    continue;
-                }
-                summary.bytes = SaturatingAdd(summary.bytes, files[file_index].size);
-                if (summary.count != (std::numeric_limits<std::size_t>::max)()) {
-                    ++summary.count;
-                }
-            }
-        }
-        return summary;
+        return {cached_selected_files_, cached_selected_bytes_};
     }
 
     void StopCleanupAndDiscardPendingEvents() {
@@ -4272,7 +4275,6 @@ private:
         range_editor_window_ = nullptr;
         auto* editor = new RangeEditorDialog(hwnd_, custom_include_paths_, custom_exclude_paths_);
         if (!editor->Create()) {
-            delete editor;
             MessageBoxW(
                 hwnd_,
                 Text(TextId::GuiRangeEditorCreateFailed),
@@ -4292,7 +4294,6 @@ private:
         scan_diagnostics_ = nullptr;
         auto* diagnostics = new ScanDiagnosticsWindow(hwnd_, displayed_statistics_, diagnostic_errors_);
         if (!diagnostics->Create()) {
-            delete diagnostics;
             MessageBoxW(
                 hwnd_,
                 Text(TextId::GuiDiagnosticsCreateFailed),
@@ -4342,19 +4343,11 @@ private:
     }
 
     void BrowseForScope() {
-        BROWSEINFOW browse{};
-        browse.hwndOwner = hwnd_;
-        browse.lpszTitle = Text(TextId::GuiBrowseTitle);
-        browse.ulFlags = BIF_RETURNONLYFSDIRS | BIF_NEWDIALOGSTYLE;
-        PIDLIST_ABSOLUTE item_id_list = SHBrowseForFolderW(&browse);
-        if (item_id_list == nullptr) {
-            return;
+        const std::optional<std::wstring> selected =
+            BrowseForFolderModern(hwnd_, Text(TextId::GuiBrowseTitle));
+        if (selected.has_value() && !selected->empty()) {
+            RememberScopePath(*selected);
         }
-        wchar_t path[MAX_PATH]{};
-        if (SHGetPathFromIDListW(item_id_list, path) != FALSE) {
-            RememberScopePath(path);
-        }
-        CoTaskMemFree(item_id_list);
     }
 
     void StartScan() {
@@ -4421,7 +4414,9 @@ private:
         result_groups_.clear();
         result_group_expanded_.clear();
         result_file_checked_.clear();
+        result_group_drive_summaries_.clear();
         result_display_rows_.clear();
+        RecomputeCachedTotals();
         RefreshSelectionUi();
         diagnostic_errors_.clear();
         if (scan_diagnostics_ != nullptr) {
@@ -4485,7 +4480,7 @@ private:
                     return pending_scan_events_.size() < kMaximumPendingScanEvents || !accept_scan_events_ ||
                            discard_scan_events_for_stop_;
                 });
-                if (!accept_scan_events_ || discard_scan_events_for_stop_) {
+                if (!accept_scan_events_ || (discard_scan_events_for_stop_ && !terminal)) {
                     return;
                 }
             }
@@ -4519,8 +4514,42 @@ private:
             pending_scan_event_space_.notify_all();
         }
 
+        const std::size_t previous_row_count = result_display_rows_.size();
+        std::size_t groups_added = 0U;
+        const ScanEvent* last_event = nullptr;
         for (const ScanEvent& event : events) {
-            HandleScanEvent(event);
+            if (HandleScanEvent(event)) {
+                ++groups_added;
+            }
+            last_event = &event;
+        }
+        if (groups_added > 0U && results_ != nullptr) {
+            const int item_count = static_cast<int>((std::min)(
+                result_display_rows_.size(),
+                static_cast<std::size_t>((std::numeric_limits<int>::max)())));
+            ListView_SetItemCountEx(results_, item_count, LVSICF_NOINVALIDATEALL | LVSICF_NOSCROLL);
+            ApplyResultCheckStates();
+            if (previous_row_count > 0U && item_count >= static_cast<int>(previous_row_count)) {
+                RECT appended_rows{};
+                if (ListView_GetItemRect(
+                        results_,
+                        static_cast<int>(previous_row_count),
+                        &appended_rows,
+                        LVIR_BOUNDS) != FALSE) {
+                    RECT client{};
+                    GetClientRect(results_, &client);
+                    appended_rows.bottom = client.bottom;
+                    InvalidateRect(results_, &appended_rows, FALSE);
+                } else {
+                    InvalidateRect(results_, nullptr, FALSE);
+                }
+            } else {
+                InvalidateRect(results_, nullptr, FALSE);
+            }
+        }
+        if (last_event != nullptr) {
+            SetControlsForState(last_event->state);
+            UpdateMetrics(last_event->statistics);
         }
 
         bool drain_again{};
@@ -4550,15 +4579,25 @@ private:
         pending_scan_event_space_.notify_all();
     }
 
-    void HandleScanEvent(const ScanEvent& event) {
+    bool HandleScanEvent(const ScanEvent& event) {
         if (event.kind == ScanEventKind::FileError || event.kind == ScanEventKind::Failed) {
             AppendDiagnosticError(event.file_path, event.message);
         }
+        bool group_added = false;
         if (event.duplicate_group) {
+            const std::size_t group_index = result_groups_.size();
+            const std::size_t file_count = event.duplicate_group->files.size();
+            result_group_drive_summaries_[event.duplicate_group->id] =
+                GroupDriveSummary(*event.duplicate_group);
             result_groups_.push_back(event.duplicate_group);
             result_group_expanded_.push_back(false);
-            result_file_checked_.push_back(std::vector<bool>(event.duplicate_group->files.size(), false));
-            RebuildResultDisplayRows();
+            result_file_checked_.push_back(std::vector<bool>(file_count, false));
+            result_display_rows_.push_back({ResultRowKind::Group, group_index, 0U});
+            cached_total_files_ += file_count;
+            cached_total_bytes_ = SaturatingAdd(
+                cached_total_bytes_,
+                SaturatingMultiply(event.duplicate_group->file_size, static_cast<std::uint64_t>(file_count)));
+            group_added = true;
         }
 
         // Keep the left status pane stable while a scan is active.  Per-file
@@ -4591,8 +4630,7 @@ private:
             }
             break;
         }
-        SetControlsForState(event.state);
-        UpdateMetrics(event.statistics);
+        return group_added;
     }
 
     void UpdateMetrics(const ScanStatistics& statistics) {
@@ -4719,8 +4757,8 @@ private:
         const UINT dpi = GetDpiForWindow(hwnd_);
         const int area_width = area.right - area.left;
         const int area_height = area.bottom - area.top;
-        const int icon_width = (std::min)(ScaleForDpi(14, dpi), (std::max)(0, area_width - 8));
-        const int icon_height = (std::min)(ScaleForDpi(10, dpi), (std::max)(0, area_height - 6));
+        const int icon_width = (std::min)(ScaleForDpi(14, dpi), (std::max)(0, area_width - ScaleForDpi(8, dpi)));
+        const int icon_height = (std::min)(ScaleForDpi(10, dpi), (std::max)(0, area_height - ScaleForDpi(6, dpi)));
         if (icon_width <= 2 || icon_height <= 2) {
             return;
         }
@@ -4754,6 +4792,10 @@ private:
         const LPARAM l_param,
         const UINT_PTR subclass_id,
         const DWORD_PTR reference_data) {
+        if (message == WM_NCDESTROY) {
+            RemoveWindowSubclass(status, StatusBarSubclassProcedure, subclass_id);
+            return DefSubclassProc(status, message, w_param, l_param);
+        }
         auto* self = reinterpret_cast<MainWindow*>(reference_data);
         if (self == nullptr) {
             return DefSubclassProc(status, message, w_param, l_param);
@@ -4884,6 +4926,18 @@ private:
         }
     }
 
+    void DiscardPendingRangeEditorMessages() {
+        MSG message{};
+        while (PeekMessageW(
+                   &message,
+                   hwnd_,
+                   kRangeEditorResultMessage,
+                   kRangeEditorResultMessage,
+                   PM_REMOVE) != FALSE) {
+            delete reinterpret_cast<RangeEditorResult*>(message.lParam);
+        }
+    }
+
     void StopSessionAndDiscardPendingEvents() {
         KillTimer(hwnd_, kScanEventDrainTimer);
         {
@@ -4930,7 +4984,10 @@ private:
     bool preview_visible_{true};
     int preview_thumbnail_request_side_{};
     int applied_row_height_{};
-    HIMAGELIST result_state_images_{};
+    UINT current_dpi_{};
+    HTHEME button_theme_{};
+    IContextMenu2* active_context_menu2_{};
+    IContextMenu3* active_context_menu3_{};
     HWND status_{};
     bool preview_status_pressed_{};
     HFONT ui_font_{};
@@ -4968,7 +5025,13 @@ private:
     std::vector<std::shared_ptr<const DuplicateGroup>> result_groups_{};
     std::vector<bool> result_group_expanded_{};
     std::vector<std::vector<bool>> result_file_checked_{};
+    std::unordered_map<std::uint64_t, std::wstring> result_group_drive_summaries_{};
     std::vector<ResultDisplayRow> result_display_rows_{};
+    std::size_t cached_total_files_{};
+    std::uint64_t cached_total_bytes_{};
+    std::size_t cached_selected_groups_{};
+    std::size_t cached_selected_files_{};
+    std::uint64_t cached_selected_bytes_{};
     std::optional<ResultCheckState> rendered_result_header_state_{};
     bool rebuilding_result_rows_{};
     std::array<bool, std::size(kResultColumns)> result_column_visible_{
@@ -4978,6 +5041,7 @@ private:
 } // namespace
 
 int RunApplication(const HINSTANCE instance, const int show_command) {
+    const ScopedComSta com;
     INITCOMMONCONTROLSEX common_controls{};
     common_controls.dwSize = sizeof(common_controls);
     common_controls.dwICC = ICC_BAR_CLASSES | ICC_LISTVIEW_CLASSES | ICC_STANDARD_CLASSES;
@@ -4993,14 +5057,30 @@ int RunApplication(const HINSTANCE instance, const int show_command) {
         return 1;
     }
 
+    ACCEL accelerators_spec[] = {
+        {FVIRTKEY, VK_F5, static_cast<WORD>(kCommandScanStart)},
+        {FVIRTKEY, VK_F6, static_cast<WORD>(kCommandScanPause)},
+        {FVIRTKEY, VK_ESCAPE, static_cast<WORD>(kCommandScanStop)},
+    };
+    HACCEL accelerators = CreateAcceleratorTableW(
+        accelerators_spec,
+        static_cast<int>(std::size(accelerators_spec)));
+
     MSG message{};
     while (GetMessageW(&message, nullptr, 0, 0) > 0) {
         if (g_active_range_editor != nullptr && IsWindow(g_active_range_editor) != FALSE &&
             IsDialogMessageW(g_active_range_editor, &message) != FALSE) {
             continue;
         }
+        if (accelerators != nullptr &&
+            TranslateAcceleratorW(window.hwnd(), accelerators, &message) != FALSE) {
+            continue;
+        }
         TranslateMessage(&message);
         DispatchMessageW(&message);
+    }
+    if (accelerators != nullptr) {
+        DestroyAcceleratorTable(accelerators);
     }
     return static_cast<int>(message.wParam);
 }
