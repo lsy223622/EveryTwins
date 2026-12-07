@@ -1,0 +1,160 @@
+name: Release
+
+on:
+  push:
+    tags:
+      - 'v*'
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+concurrency:
+  group: release-${{ github.ref }}
+  cancel-in-progress: false
+
+jobs:
+  release:
+    name: Build and Package Windows x64
+    runs-on: windows-2022
+    defaults:
+      run:
+        shell: pwsh
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Build Release binaries
+        run: |
+          .\scripts\Invoke-Build.ps1 -Configuration Release
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+
+      - name: Run unit tests and CLI smoke check
+        run: |
+          . .\scripts\Enter-BuildEnv.ps1
+          ctest --test-dir .\out\build\vs2022-x64 -C Release --output-on-failure
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          .\out\build\vs2022-x64\Release\everytwins_cli.exe --help
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+
+      - name: Package Release ZIP and compute SHA-256
+        id: package
+        run: |
+          . .\scripts\Enter-BuildEnv.ps1
+          $distDir = Join-Path $env:GITHUB_WORKSPACE 'dist'
+          New-Item -ItemType Directory -Force -Path $distDir | Out-Null
+
+          Push-Location .\out\build\vs2022-x64
+          try {
+              cpack --config .\CPackConfig.cmake -C Release
+              if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          } finally {
+              Pop-Location
+          }
+
+          $zip = Get-ChildItem .\out\build\vs2022-x64\EveryTwins-*-win-x64.zip | Select-Object -First 1
+          if (-not $zip) {
+              throw 'Expected CPack ZIP archive was not generated.'
+          }
+
+          $destZip = Join-Path $distDir $zip.Name
+          Copy-Item -LiteralPath $zip.FullName -Destination $destZip -Force
+
+          Add-Type -AssemblyName System.IO.Compression.FileSystem
+          $archive = [System.IO.Compression.ZipFile]::OpenRead($destZip)
+          try {
+              $entries = $archive.Entries | ForEach-Object { $_.FullName -replace '^[^/]+/', '' }
+              $required = @(
+                  'everytwins_gui.exe',
+                  'everytwins_cli.exe',
+                  'LICENSE',
+                  'README.md',
+                  'README.zh-CN.md',
+                  'TESTING.md',
+                  'THIRD_PARTY_NOTICES.md',
+                  'licenses/blake3/LICENSE_A2',
+                  'licenses/blake3/LICENSE_A2LLVM',
+                  'licenses/blake3/LICENSE_CC0',
+                  'licenses/everything-sdk3/Changes.txt'
+              )
+              foreach ($item in $required) {
+                  if ($entries -notcontains $item) {
+                      throw "Missing required package entry: $item"
+                  }
+              }
+              $forbidden = $entries | Where-Object { $_ -match '(^|/)Everything[^/]*\.(exe|dll)$' }
+              if ($forbidden) {
+                  throw "Forbidden Everything binary found in archive: $($forbidden -join ', ')"
+              }
+          } finally {
+              $archive.Dispose()
+          }
+
+          $sha256 = (Get-FileHash -LiteralPath $destZip -Algorithm SHA256).Hash.ToLowerInvariant()
+          $shaPath = "$destZip.sha256"
+          "$sha256  $($zip.Name)" | Set-Content -LiteralPath $shaPath -Encoding ascii
+
+          Write-Host "Packaged: $($zip.Name) ($((Get-Item -LiteralPath $destZip).Length) bytes)"
+          Write-Host "SHA-256:  $sha256"
+
+          Add-Content -LiteralPath $env:GITHUB_OUTPUT -Value "zip_name=$($zip.Name)"
+          Add-Content -LiteralPath $env:GITHUB_OUTPUT -Value "zip_path=$destZip"
+          Add-Content -LiteralPath $env:GITHUB_OUTPUT -Value "sha_path=$shaPath"
+          Add-Content -LiteralPath $env:GITHUB_OUTPUT -Value "sha256=$sha256"
+
+          $summary = @(
+              '### Windows x64 Portable Package',
+              "- **Archive:** ``$($zip.Name)``",
+              "- **SHA-256:** ``$sha256``"
+          ) -join "`n"
+          $summary | Add-Content -LiteralPath $env:GITHUB_STEP_SUMMARY -Encoding utf8
+
+      - name: Upload workflow artifacts
+        uses: actions/upload-artifact@v4
+        with:
+          name: EveryTwins-win-x64
+          path: dist/*
+          if-no-files-found: error
+
+      - name: Publish GitHub Release
+        if: startsWith(github.ref, 'refs/tags/')
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          $tag = $env:GITHUB_REF_NAME
+          $zipPath = '${{ steps.package.outputs.zip_path }}'
+          $shaPath = '${{ steps.package.outputs.sha_path }}'
+          $zipName = '${{ steps.package.outputs.zip_name }}'
+          $sha256 = '${{ steps.package.outputs.sha256 }}'
+
+          $releaseExists = $false
+          gh release view $tag *> $null
+          if ($LASTEXITCODE -eq 0) {
+              $releaseExists = $true
+          }
+
+          if ($releaseExists) {
+              gh release upload $tag $zipPath $shaPath --clobber
+              if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          } else {
+              $notes = @(
+                  '### Checksums (SHA-256)',
+                  '',
+                  '```text',
+                  "$sha256  $zipName",
+                  '```'
+              ) -join "`n"
+              $ghArgs = @(
+                  'release', 'create', $tag,
+                  $zipPath, $shaPath,
+                  '--title', $tag,
+                  '--generate-notes',
+                  '--notes', $notes
+              )
+              if ($tag -match '-') {
+                  $ghArgs += '--prerelease'
+              }
+              & gh @ghArgs
+              if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          }

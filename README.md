@@ -13,7 +13,19 @@ Find duplicate files across your whole PC in seconds — powered by Everything 1
 
 **English** · [简体中文](README.zh-CN.md)
 
+<br />
+
+<img src="docs/screenshots/everytwins-demo.png" width="900" alt="EveryTwins Win32 GUI showing confirmed duplicate groups, expanded paths, selection checkboxes, and Explorer file preview" />
+
 </div>
+
+> **Demo scan benchmark (68 mixed files, 678.95 MiB total):** Everything 1.5 filtered out all 25 unique files at query time and returned **19 duplicate groups (43 files, 672.58 MiB duplicate footprint)**. Keeping one copy per group reclaims **367.79 MiB** across **24 redundant copies**.
+>
+> | Mode | Measured Time | Content I/O Read | Result |
+> | --- | --- | --- | --- |
+> | **Metadata-only** (`everytwins_cli.exe`) | **~0.20 – 0.34 s** | 0 B | 19 size groups (43 files) |
+> | **Sample hash** (`everytwins_cli.exe`) | **~0.23 – 0.51 s** | 24.40 MiB (5 × 64 KiB windows on large files) | 43 candidates matched |
+> | **Full BLAKE3-256** (`everytwins_gui.exe` / CLI) | **~0.72 s** warm *(0.72–1.13 s GUI warm; 9.39 s CLI cold read)* | 24.40 MiB sampled + 652.55 MiB full-read *(29 small files reused with 0 re-reads)* | 19 confirmed duplicate groups |
 
 ---
 
