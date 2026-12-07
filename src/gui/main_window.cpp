@@ -2598,7 +2598,10 @@ private:
     }
 
     [[nodiscard]] SelectedFileSummary SelectedFileTotals() const {
-        return {cached_selected_files_, cached_selected_bytes_};
+        return SelectedFileSummary{
+            .bytes = cached_selected_bytes_,
+            .count = cached_selected_files_,
+        };
     }
 
     void StopCleanupAndDiscardPendingEvents() {
